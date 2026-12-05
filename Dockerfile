@@ -51,6 +51,16 @@ RUN set -eux; \
     git diff --check; \
     echo "HPWNR patch applied and verified"
 
+# Preserve URI authentication and unique proxy names.
+RUN set -eux; \
+    PATCH=/tmp/mihomo-uri-parser.patch; \
+    git apply --check "$PATCH"; \
+    git apply "$PATCH"; \
+    grep -Fq 'url.PathUnescape(auth)' common/convert/converter.go; \
+    grep -Fq 'names[candidate] = 0' common/convert/converter.go; \
+    git diff --check; \
+    echo "URI parser fixes applied and verified"
+
 # origin https://github.com/MetaCubeX/mihomo/pull/3326.patch
 RUN set -eux; \
     PATCH=/tmp/mihomo-reality-x25519mlkem768-clienthello.patch; \

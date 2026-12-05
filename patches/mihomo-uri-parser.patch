@@ -1,0 +1,132 @@
+diff --git a/common/convert/converter.go b/common/convert/converter.go
+index 3861c79..32ad487 100644
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -110,7 +110,12 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 					hysteria2["password"] = auth
+ 				}
+ 			} else if auth := urlHysteria2.User.String(); auth != "" {
+-				hysteria2["password"] = auth
++				// URI userinfo is percent-encoded; authentication expects the original bytes.
++				decoded, err := url.PathUnescape(auth)
++				if err != nil {
++					continue
++				}
++				hysteria2["password"] = decoded
+ 			}
+ 
+ 			proxies = append(proxies, hysteria2)
+@@ -725,13 +730,18 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ }
+ 
+ func uniqueName(names map[string]int, name string) string {
+-	if index, ok := names[name]; ok {
++	index, exists := names[name]
++	if !exists {
++		names[name] = 0
++		return name
++	}
++	for {
+ 		index++
+-		names[name] = index
+-		name = fmt.Sprintf("%s-%02d", name, index)
+-	} else {
+-		index = 0
+-		names[name] = index
++		candidate := fmt.Sprintf("%s-%02d", name, index)
++		if _, taken := names[candidate]; !taken {
++			names[name] = index
++			names[candidate] = 0
++			return candidate
++		}
+ 	}
+-	return name
+ }
+diff --git a/common/convert/name_collision_test.go b/common/convert/name_collision_test.go
+new file mode 100644
+index 0000000..bdf40f9
+--- /dev/null
++++ b/common/convert/name_collision_test.go
+@@ -0,0 +1,82 @@
++package convert
++
++import (
++	"net/url"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func TestUniqueNameReservesGeneratedAndExplicitNames(t *testing.T) {
++	for _, order := range [][]string{{"Demo", "Demo", "Demo-01"}, {"Demo", "Demo-01", "Demo"}} {
++		names := make(map[string]int)
++		result := make(map[string]bool)
++		for _, name := range order {
++			candidate := uniqueName(names, name)
++			if result[candidate] {
++				t.Fatalf("duplicate name %s for input %v", candidate, order)
++			}
++			result[candidate] = true
++		}
++	}
++}
++
++func TestDuplicateNameCannotDropURI(t *testing.T) {
++	const prefix = "vless://11111111-2222-4333-8444-555555555555@192.0.2."
++	uris := strings.Join([]string{
++		prefix + "1:443?type=tcp#Demo",
++		prefix + "2:443?type=tcp#Demo",
++		prefix + "3:443?type=tcp#Demo-01",
++	}, "\n")
++	proxies, err := ConvertsV2Ray([]byte(uris))
++	if err != nil || len(proxies) != 3 {
++		t.Fatalf("expected all 3 URI maps; got %d, error: %v", len(proxies), err)
++	}
++	names := make(map[string]bool)
++	for _, proxy := range proxies {
++		name := proxy["name"].(string)
++		if names[name] {
++			t.Fatalf("duplicate name: %s", name)
++		}
++		names[name] = true
++	}
++}
++
++func TestHysteria2AuthDecodesUserInfo(t *testing.T) {
++	for _, test := range []struct{ uri, auth string }{
++		{"hysteria2://test-only%2BA%2FB%3A%40%23%3F@192.0.2.2:443/#hy2", "test-only+A/B:@#?"},
++		{"hy2://user:pass%20word%2B@192.0.2.2:443/#hy2", "user:pass word+"},
++	} {
++		proxies, err := ConvertsV2Ray([]byte(test.uri))
++		if err != nil || len(proxies) != 1 || proxies[0]["password"] != test.auth {
++			t.Fatalf("Hysteria2 auth must be decoded exactly once: count=%d, error=%v", len(proxies), err)
++		}
++	}
++}
++
++func TestHPWNRXHTTPFieldsRoundTrip(t *testing.T) {
++	q := url.Values{
++		"security": {"tls"}, "type": {"xhttp"}, "fp": {"edge"},
++		"sni": {"sni.example.invalid"}, "alpn": {"h2,http/1.1"},
++		"host": {"host.example.invalid"}, "path": {"/a?b=c&d=hello + world"},
++		"mode":  {"stream-up"},
++		"extra": {`{"xPaddingBytes":"50-120","xmux":{"maxConcurrency":"4-8","maxConnections":2}}`},
++	}
++	uri := "vless://11111111-2222-4333-8444-555555555555@192.0.2.1:443?" + q.Encode() + "#xhttp"
++	proxies, err := ConvertsV2Ray([]byte(uri))
++	if err != nil || len(proxies) != 1 {
++		t.Fatalf("conversion failed: %v", err)
++	}
++	p := proxies[0]
++	if p["client-fingerprint"] != "edge" || p["servername"] != "sni.example.invalid" {
++		t.Fatal("TLS data lost")
++	}
++	want := map[string]any{
++		"host": "host.example.invalid", "path": "/a?b=c&d=hello + world", "mode": "stream-up",
++		"x-padding-bytes": "50-120",
++		"reuse-settings":  map[string]any{"max-concurrency": "4-8", "max-connections": "2"},
++	}
++	if !reflect.DeepEqual(p["xhttp-opts"], want) {
++		t.Fatalf("XHTTP mapping mismatch: got %v", p["xhttp-opts"])
++	}
++}
