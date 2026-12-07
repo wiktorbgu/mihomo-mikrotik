@@ -113,8 +113,7 @@ func runBuild(args []string) int {
 	}
 	tplBytes, err := os.ReadFile(opts.template)
 	if err != nil {
-		logf("template %s not readable: %v", opts.template, err)
-		return 1
+		return opts.degradedFallback(fmt.Sprintf("template %s not readable: %v", opts.template, err))
 	}
 
 	// Shape A (default block) fixes the stable name universe (template groups
@@ -122,33 +121,55 @@ func runBuild(args []string) int {
 	// masking name collisions with previously emitted policy artifacts.
 	providers, env, err := shapeAState(tplBytes)
 	if err != nil {
-		logf("template state: %v", err)
-		return 1
+		return opts.degradedFallback(fmt.Sprintf("template state: %v", err))
 	}
 	caches := readCaches(opts.workdir, providers)
-	frag := buildFragment(env, providers, caches)
+	frag := buildFragment(env, providers, caches, opts.outDir)
 	for _, n := range frag.notes {
 		logf("%s", n)
 	}
 
 	if err := os.MkdirAll(opts.outDir, 0o755); err != nil {
-		logf("cannot create fragment dir %s: %v", opts.outDir, err)
-		return 1
+		return opts.degradedFallback(fmt.Sprintf("cannot create fragment dir %s: %v", opts.outDir, err))
 	}
-	blockPath := filepath.Join(opts.outDir, "block")
-	groupsPath := filepath.Join(opts.outDir, "groups")
-	if err := os.WriteFile(blockPath, []byte(frag.block), 0o644); err != nil {
-		logf("cannot write %s: %v", blockPath, err)
-		return 1
-	}
-	if err := os.WriteFile(groupsPath, []byte(frag.groups), 0o644); err != nil {
-		logf("cannot write %s: %v", groupsPath, err)
-		return 1
+	if err := writeFragmentFiles(opts.outDir, frag); err != nil {
+		return opts.degradedFallback(err.Error())
 	}
 	if len(frag.active) > 0 {
 		logf("boot: subscription policies active: %s", strings.Join(frag.active, ","))
 	}
 	return 0
+}
+
+// writeFragmentFiles writes the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS fragment
+// files that the entrypoint expands into the generated config.
+func writeFragmentFiles(outDir string, frag fragment) error {
+	blockPath := filepath.Join(outDir, "block")
+	groupsPath := filepath.Join(outDir, "groups")
+	if err := os.WriteFile(blockPath, []byte(frag.block), 0o644); err != nil {
+		return fmt.Errorf("cannot write %s: %w", blockPath, err)
+	}
+	if err := os.WriteFile(groupsPath, []byte(frag.groups), 0o644); err != nil {
+		return fmt.Errorf("cannot write %s: %w", groupsPath, err)
+	}
+	return nil
+}
+
+// degradedFallback is the boot degradation path for every `subpolicy build`
+// failure: it still emits the unchanged default template rules block (the
+// exact no-policy Shape A bytes), so a degraded boot keeps a working rules
+// set instead of a rules-free (routing falls through to DIRECT) config. The
+// failure stays loud: nonzero exit plus the logged cause.
+func (o *options) degradedFallback(cause string) int {
+	fb := fragment{block: emitDefaultBlock()}
+	if err := os.MkdirAll(o.outDir, 0o755); err == nil {
+		if werr := writeFragmentFiles(o.outDir, fb); werr == nil {
+			logf("build failed (%s); emitted default template rules fallback", cause)
+			return 1
+		}
+	}
+	logf("build failed (%s); fallback fragment could not be written to %s", cause, o.outDir)
+	return 1
 }
 
 // shapeAState derives providers and local names from the default template
@@ -227,7 +248,6 @@ func markerSet(tplBytes []byte) bool {
 
 type regenerator struct {
 	opts             options
-	lastApplied      string // digest of the fragment successfully activated
 	lastFragment     string // digest last seen (change-detection for notes)
 	pending          string // digest renamed to disk but not yet accepted by the API
 	selectorFails    int    // consecutive failed selector API reads (log dedupe)
@@ -236,6 +256,9 @@ type regenerator struct {
 	poolLastGood     map[string]poolStatus
 	poolLastAlive    map[string]int
 	warnedFile       map[string]bool
+	lastValidateNote string             // last "validation rejected" note logged (dedupe)
+	regenStats       map[string]fileKey // stat identity of regen inputs at the last full cycle
+	regenSettled     bool               // last full regen cycle left nothing to do
 }
 
 // cycle regenerates, validates and (when changed) activates the config once,
@@ -273,8 +296,18 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 	if err != nil {
 		return fmt.Errorf("shape A: %w", err)
 	}
+
+	// cheap change gate before the expensive work (cache re-read, remarshal,
+	// full regen compare): identical stats over every input plus a previous
+	// cycle that left nothing to do means the regen would be a no-op again —
+	// except a pending reload retry, which needs the retry path below.
+	snap := r.regenSnapshot(providers)
+	if r.regenSettled && r.pending == "" && statKeysEqual(r.regenStats, snap) {
+		return nil
+	}
+
 	caches := readCaches(r.opts.workdir, providers)
-	frag := buildFragment(env, providers, caches)
+	frag := buildFragment(env, providers, caches, r.opts.outDir)
 
 	if frag.digest() != r.lastFragment {
 		r.lastFragment = frag.digest()
@@ -302,11 +335,9 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 				return fmt.Errorf("reload retry: %w", err)
 			}
 			logf("config reloaded (retry): %s", strings.Join(frag.active, ","))
-			r.lastApplied = frag.digest()
 		}
 		// otherwise the running config already matches the file bytes
-		r.lastApplied = frag.digest()
-		return nil
+		return r.settleRegen(snap)
 	}
 
 	if err := os.WriteFile(tmpPath, generated, 0o644); err != nil {
@@ -317,12 +348,13 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 		out, err := r.validate(tmpPath)
 		if err != nil {
 			_ = os.Remove(tmpPath)
-			logf("validation rejected the new config: %v%s", err, tail(out, 2000))
-			return nil // keep the last working policy active and on disk
+			r.logValidationRejection(fmt.Sprintf("validation rejected the new config: %v%s", err, tail(out, 2000)))
+			return r.settleRegen(snap) // keep the last working policy active and on disk
 		}
+		r.lastValidateNote = "" // a healthy validation resets the rejection note
 	}
 	if r.opts.noApply {
-		return nil
+		return r.settleRegen(snap)
 	}
 
 	if err := os.Rename(tmpPath, cfgPath); err != nil {
@@ -333,9 +365,75 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 		return fmt.Errorf("reload (config file updated, Mihomo still runs the previous config): %w", err)
 	}
 	logf("config reloaded: %s", reloadSummary(frag))
-	r.lastApplied = frag.digest()
 	r.pending = ""
+	return r.settleRegen(snap)
+}
+
+// fileKey is the cheap stat-level identity (mtime + size) of one regen input.
+// A content change that keeps both mtime and size is accepted collateral of
+// this minimality: subscription caches are rewritten by mihomo's own fetch,
+// which gives them a fresh mtime on every successful fetch.
+type fileKey struct {
+	size   int64
+	mt     time.Time
+	exists bool
+}
+
+func statKey(path string) fileKey {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileKey{}
+	}
+	return fileKey{size: st.Size(), mt: st.ModTime(), exists: true}
+}
+
+func statKeysEqual(a, b map[string]fileKey) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		vb, ok := b[k]
+		if !ok || va != vb {
+			return false
+		}
+	}
+	return true
+}
+
+// regenSnapshot collects the stat identity of every input the regen path
+// depends on: the template, the generated config file and every provider
+// cache. It is taken BEFORE the cycle works: a fetch landing mid-cycle must
+// make the next cycle see different stats, or that fetch would stay
+// unprocessed until its content changes again.
+func (r *regenerator) regenSnapshot(providers []httpProvider) map[string]fileKey {
+	out := map[string]fileKey{
+		r.opts.template:     statKey(r.opts.template),
+		r.opts.configPath(): statKey(r.opts.configPath()),
+	}
+	for _, pv := range providers {
+		path := providerCachePath(r.opts.workdir, pv)
+		out[path] = statKey(path)
+	}
+	return out
+}
+
+// settleRegen marks the current inputs as reconciled: while their stats stay
+// identical, subsequent cycles can skip the expensive regen.
+func (r *regenerator) settleRegen(snap map[string]fileKey) error {
+	r.regenStats = snap
+	r.regenSettled = true
 	return nil
+}
+
+// logValidationRejection deduplicates the per-cycle "validation rejected"
+// note the way warnedFile/lastSelectorNote do: a persistently bad fragment
+// must not spam the log every cycle.
+func (r *regenerator) logValidationRejection(note string) {
+	if note == r.lastValidateNote {
+		return
+	}
+	logf("%s", note)
+	r.lastValidateNote = note
 }
 
 // --------------------------------------------------------------------------
@@ -536,6 +634,11 @@ func (r *regenerator) reload(path string) error {
 	return r.apiPut("/configs", fmt.Sprintf(`{"path":%q}`, abs))
 }
 
+// apiHTTPClient bounds every controller request with a deadline: on
+// http.DefaultClient a wedged mihomo API would stall the whole watch loop.
+// Override the Timeout in tests for fast wedged-server cases.
+var apiHTTPClient = &http.Client{Timeout: 30 * time.Second}
+
 // apiDo performs one authenticated request against the local controller.
 func (r *regenerator) apiDo(method, path, body string) ([]byte, error) {
 	port := getenv("UI_PORT", "9090")
@@ -553,7 +656,7 @@ func (r *regenerator) apiDo(method, path, body string) ([]byte, error) {
 	if secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := apiHTTPClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

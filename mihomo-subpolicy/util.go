@@ -61,7 +61,9 @@ func yamlScalar(v any) string {
 }
 
 // yamlFieldLines renders one `key: value` (or block) YAML field at the given
-// indent, keeping value order deterministic.
+// indent, keeping value order deterministic. Nested map keys come from parsed
+// subscription documents: they are always double-quoted so a crafted key
+// (e.g. "a: [b") cannot corrupt the structure of the generated YAML.
 func yamlFieldLines(indent int, key string, v any) []string {
 	pad := strings.Repeat(" ", indent)
 	switch t := v.(type) {
@@ -73,7 +75,7 @@ func yamlFieldLines(indent int, key string, v any) []string {
 		}
 		sort.Strings(keys)
 		for _, k := range keys {
-			lines = append(lines, yamlFieldLines(indent+2, k, t[k])...)
+			lines = append(lines, yamlFieldLines(indent+2, yamlString(k), t[k])...)
 		}
 		return lines
 	case []any:

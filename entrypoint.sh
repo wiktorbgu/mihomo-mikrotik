@@ -815,14 +815,26 @@ export HWID
 SUBPOLICY_BLOCK=""
 SUBPOLICY_GROUPS=""
 if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
-  if /usr/bin/subpolicy build -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -out "$WORKDIR/.subpolicy"; then
-    if [ -s "$WORKDIR/.subpolicy/block" ]; then
-      SUBPOLICY_BLOCK="$(cat "$WORKDIR/.subpolicy/block")"
-      [ -s "$WORKDIR/.subpolicy/groups" ] && SUBPOLICY_GROUPS="$(cat "$WORKDIR/.subpolicy/groups")"
-      if grep -qF 'target-sub-rule' "$WORKDIR/.subpolicy/block"; then
-          log "subpolicy: subscription routing policies prepared (see ROUTING group)"
-      fi
+  SUBPOLICY_BUILD_ERR=""
+  if ! /usr/bin/subpolicy build -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -out "$WORKDIR/.subpolicy"; then
+    # сборка может упасть, но helper обязан оставить дефолтный блок правил
+    # Shape A (деградация без потери правил); ошибка не проглатываем.
+    SUBPOLICY_BUILD_ERR=1
+    log "subpolicy: build failed, see helper log above; using default template rules block (degraded)"
+  fi
+  if [ -s "$WORKDIR/.subpolicy/block" ]; then
+    SUBPOLICY_BLOCK="$(cat "$WORKDIR/.subpolicy/block")"
+    [ -s "$WORKDIR/.subpolicy/groups" ] && SUBPOLICY_GROUPS="$(cat "$WORKDIR/.subpolicy/groups")"
+    if grep -qF 'target-sub-rule' "$WORKDIR/.subpolicy/block"; then
+        log "subpolicy: subscription routing policies prepared (see ROUTING group)"
+    elif [ -n "$SUBPOLICY_BUILD_ERR" ]; then
+        log "subpolicy: degraded boot with default template rules (see build error above)"
     fi
+  elif [ -n "$SUBPOLICY_BUILD_ERR" ]; then
+    # даже fallback-файл не записан: конфиг без rules молча маршрутизирует
+    # всё в DIRECT — стартуем громко с ошибкой вместо тишины.
+    log "subpolicy: no rules block could be generated (build failed, no fallback file); refusing a rules-free config"
+    exit 1
   fi
 fi
 

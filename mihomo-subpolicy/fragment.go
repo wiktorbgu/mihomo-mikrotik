@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 )
@@ -22,9 +24,13 @@ func (f fragment) digest() string {
 // buildFragment renders both placeholders for the current cache state.
 // Without any active policy the block stays the exact template rules block
 // (Shape A parity with the previous container behavior).
-func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte) fragment {
+// stateDir (the $WORKDIR/.subpolicy state directory, "" disables retention)
+// holds the last successfully mapped content per provider: fresh content
+// that cannot be parsed/mapped falls back to it so a rules-import error
+// keeps the subscription's last working policy.
+func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) fragment {
 	var fb fragment
-	policies, notes := extractPolicies(env, providers, caches)
+	policies, notes := extractPolicies(env, providers, caches, stateDir)
 	fb.notes = notes
 
 	if len(policies) == 0 {
@@ -59,10 +65,25 @@ func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]b
 	return fb
 }
 
+// mapContent is the full per-provider mapping pipeline: parse one
+// subscription document and remap every rule/group/rule-provider into the
+// generated namespace. It fails when any element cannot be represented.
+func mapContent(env *envInfo, pv httpProvider, content []byte) (*policy, error) {
+	sub, err := readCache(content)
+	if err != nil {
+		return nil, err
+	}
+	return newExtractor(env).buildPolicy(pv.name, sub)
+}
+
 // extractPolicies parses every provider cache and maps its policy. A provider
 // whose fresh fetch carries no rules contributes nothing (and its routing
-// option disappears on the next regeneration).
-func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte) ([]*policy, []string) {
+// option disappears on the next regeneration) — that is a legitimate content
+// change, kept distinct from failures. Fresh content that fails to parse or
+// map falls back to the retained last successfully mapped content so the
+// subscription's working policy survives the error; without any retained
+// content the provider contributes nothing (as before).
+func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) ([]*policy, []string) {
 	var policies []*policy
 	var notes []string
 	for _, pv := range providers {
@@ -71,24 +92,85 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 			notes = append(notes, "no fetched cache for provider "+pv.name+" yet")
 			continue
 		}
-		sub, err := readCache(content)
-		if err != nil {
-			notes = append(notes, fmtProviderError(pv.name, err))
-			continue
-		}
-		if !sub.hasRules {
+		sub, perr := readCache(content)
+		if perr == nil && !sub.hasRules {
 			notes = append(notes, "provider "+pv.name+" carries no rules")
 			continue
 		}
-		e := newExtractor(env)
-		p, err := e.buildPolicy(pv.name, sub)
-		if err != nil {
-			notes = append(notes, "provider "+pv.name+" policy rejected: "+err.Error())
+		var fail string
+		var mapped *policy
+		if perr != nil {
+			fail = fmtProviderError(pv.name, perr)
+		} else if p, berr := newExtractor(env).buildPolicy(pv.name, sub); berr != nil {
+			fail = "provider " + pv.name + " policy rejected: " + berr.Error()
+		} else {
+			mapped = p
+		}
+		if mapped != nil {
+			retainLastGood(stateDir, pv.name, content)
+			policies = append(policies, mapped)
 			continue
 		}
-		policies = append(policies, p)
+		if good, hasGood := retainedLastGood(stateDir, pv.name); hasGood {
+			if last, gerr := mapContent(env, pv, good); gerr == nil {
+				notes = append(notes, fail+"; kept the last working policy")
+				policies = append(policies, last)
+				continue
+			} else {
+				notes = append(notes, fail+"; retained last working policy is also unmappable: "+gerr.Error())
+				continue
+			}
+		}
+		notes = append(notes, fail)
 	}
 	return policies, notes
+}
+
+// lastGoodDirName is the subdirectory of the state dir that retains the last
+// successfully mapped subscription content per provider.
+const lastGoodDirName = "lastgood"
+
+func lastGoodPath(stateDir, provider string) string {
+	return filepath.Join(stateDir, lastGoodDirName, safeName(provider)+".yaml")
+}
+
+// retainLastGood stores the subscription content whose policy just mapped
+// successfully. Retention is content-level: the regular extract pipeline
+// re-derives the rendered fragment from it, so the retained policy always
+// stays consistent with the live namespace mapping.
+func retainLastGood(stateDir, provider string, content []byte) {
+	if stateDir == "" {
+		return
+	}
+	path := lastGoodPath(stateDir, provider)
+	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, content) {
+		return // unchanged: nothing to store
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		logf("cannot create %s: %v", filepath.Dir(path), err)
+		return
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, content, 0o644); err != nil {
+		logf("cannot write %s: %v", tmp, err)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		logf("cannot update %s: %v", path, err)
+	}
+}
+
+// retainedLastGood loads the retained last working content of one provider.
+func retainedLastGood(stateDir, provider string) ([]byte, bool) {
+	if stateDir == "" {
+		return nil, false
+	}
+	buf, err := os.ReadFile(lastGoodPath(stateDir, provider))
+	if err != nil || len(bytes.TrimSpace(buf)) == 0 {
+		return nil, false
+	}
+	return buf, true
 }
 
 func fmtProviderError(name string, err error) string {

@@ -558,12 +558,20 @@ func readCache(content []byte) (*subscription, error) {
 // providerCachePath mirrors constant/path.go GetPathByHash("proxies", url):
 // an http proxy-provider without an explicit path caches its fetched body at
 // <homedir>/proxies/<md5(hex-of-url)>. The add_provider block of the
-// entrypoint never emits a path, so this always applies here. The file is
-// owned and written by Mihomo's own fetch — read-only reuse, no second
-// download, and it is written only after a successful proxy parse.
+// entrypoint never emits a path for proxy-providers, so this always applies
+// here. The file is owned and written by Mihomo's own fetch — read-only
+// reuse, no second download, and it is written only after a successful proxy
+// parse.
 func providerCachePath(workdir string, provider httpProvider) string {
 	if provider.path != "" {
-		return provider.path
+		// An explicitly configured path resolves against the Mihomo home
+		// dir the same way Mihomo resolves it (relative provider paths are
+		// joined with the home dir, absolute ones stay); never against this
+		// helper's CWD.
+		if filepath.IsAbs(provider.path) {
+			return provider.path
+		}
+		return filepath.Join(workdir, provider.path)
 	}
 	sum := md5.Sum([]byte(provider.url))
 	return filepath.Join(workdir, "proxies", hex.EncodeToString(sum[:]))

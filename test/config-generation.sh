@@ -320,7 +320,22 @@ $(cat "$WORK/shapeB1/groups")" \
 $(cat "$WORK/shapeB3/groups")"
 
 # ---------------------------------------------------------------------------
-# 4. validation with the real Mihomo binary when available
+# 4. degraded boot: any `subpolicy build` failure must emit the unchanged
+#    default template rules block (parity fallback), never an empty block
+# ---------------------------------------------------------------------------
+DEGRADED="$WORK/degraded-out"
+rm -rf "$DEGRADED"
+if "$HELPER" build -template "$WORK/template-missing.yaml" -workdir "$WORKDIR" \
+     -config-name "$CONFIG" -out "$DEGRADED" >/dev/null 2>&1; then
+  echo "FAIL: build with unreadable template must exit nonzero"; exit 1
+fi
+[[ -s "$DEGRADED/block" ]] || { echo "FAIL: degraded build must still write the fallback block"; exit 1; }
+[[ ! -s "$DEGRADED/groups" ]] || { echo "FAIL: degraded fallback has no policy groups"; exit 1; }
+expect_eq "degraded fallback equals the Shape A default block" \
+  "$(cat "$DEGRADED/block")" "$(cat "$WORK/shapeA/block")"
+
+# ---------------------------------------------------------------------------
+# 5. validation with the real Mihomo binary when available
 # ---------------------------------------------------------------------------
 if [[ -n "$MIHOMO_BIN" ]] && command -v "$MIHOMO_BIN" >/dev/null 2>&1; then
   "$MIHOMO_BIN" -t -d "$WORKDIR" -f "$SHAPE_B_CFG" >/dev/null

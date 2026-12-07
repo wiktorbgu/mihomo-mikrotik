@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func mustEnv(t *testing.T, buf string) *envInfo {
@@ -104,7 +107,9 @@ func fragmentForDocs(t *testing.T, env *envInfo, docs map[string]string) fragmen
 	for name, doc := range docs {
 		caches[name] = []byte(doc)
 	}
-	return buildFragment(env, providers2(), caches)
+	// stateDir "" = pure extraction without last-good retention, the
+	// semantics the pre-retention tests assert.
+	return buildFragment(env, providers2(), caches, "")
 }
 
 func TestShapeAStaysDefault(t *testing.T) {
@@ -328,9 +333,14 @@ func TestProviderCachePathMirrorsMihomo(t *testing.T) {
 	if dir := filepath.Base(filepath.Dir(got)); dir != "proxies" {
 		t.Fatalf("cache must live under proxies/, got %q", dir)
 	}
-	// explicit provider paths take precedence (same semantics as Mihomo)
-	if got := providerCachePath("/etc/mihomo", httpProvider{name: "SUB1", url: "https://x", path: "cache/sub1.yaml"}); got != "cache/sub1.yaml" {
-		t.Fatalf("explicit path must win, got %q", got)
+	// explicit provider paths take precedence; a relative one resolves
+	// against the Mihomo home dir exactly like constant/path.go does (never
+	// against the helper's CWD), absolute paths stay untouched
+	if got := providerCachePath("/etc/mihomo", httpProvider{name: "SUB1", url: "https://x", path: "cache/sub1.yaml"}); got != "/etc/mihomo/cache/sub1.yaml" {
+		t.Fatalf("relative path must resolve against the workdir, got %q", got)
+	}
+	if got := providerCachePath("/etc/mihomo", httpProvider{name: "SUB1", url: "https://x", path: "/var/cache/sub1.yaml"}); got != "/var/cache/sub1.yaml" {
+		t.Fatalf("absolute path must stay unchanged, got %q", got)
 	}
 }
 
@@ -338,8 +348,8 @@ func TestFragmentDeterminism(t *testing.T) {
 	env := mustEnv(t, shapeABase)
 	sub2Doc := strings.Replace(sub1Doc, "allow.test", "block.test", 1)
 	providers := providers2()
-	a := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)})
-	b := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)})
+	a := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
+	b := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
 	if a.digest() != b.digest() {
 		t.Fatal("fragments must be deterministic")
 	}
@@ -393,5 +403,170 @@ func TestTemplateRulesConstMatchesTemplate(t *testing.T) {
 	}
 	if strings.Join(documented, "|") != strings.Join(defaultTemplateRules, "|") {
 		t.Fatalf("template documented rules out of sync with the helper:\n template: %s\n helper:   %s", documented, defaultTemplateRules)
+	}
+}
+
+// --------------------------------------------------------------------------
+// M2: last-good retention — a successfully fetched subscription whose fresh
+// content cannot be parsed/imported keeps its last working policy; a
+// legitimate rules removal is a distinct event that still drops the option.
+// --------------------------------------------------------------------------
+
+func fragActive(f fragment, provider string) bool {
+	for _, k := range f.active {
+		if k == provider {
+			return true
+		}
+	}
+	return false
+}
+
+func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	providers := providers2()
+	state := t.TempDir()
+
+	frag1 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc)}, state)
+	if !fragActive(frag1, "SUB1") {
+		t.Fatalf("working policy must activate: %v", frag1.active)
+	}
+	retained, ok := retainedLastGood(state, "SUB1")
+	if !ok || !bytes.Equal(retained, []byte(sub1Doc)) {
+		t.Fatal("a mapped policy must retain its content for the provider")
+	}
+
+	badFresh := "rules:\n  - DOMAIN,x.test,NOSUCH\n"
+
+	// fresh content parses but its policy cannot be mapped -> last good kept
+	frag2 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
+	if !fragActive(frag2, "SUB1") {
+		t.Fatalf("unmappable fresh content must keep the last working policy, got %v", frag2.active)
+	}
+	if frag2.digest() != frag1.digest() {
+		t.Fatal("the retained policy must render the identical fragment")
+	}
+	found := false
+	for _, n := range frag2.notes {
+		if strings.Contains(n, "kept the last working policy") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("the retention fallback must be visible in the notes: %v", frag2.notes)
+	}
+
+	// exactly the same fresh content without retained state drops the policy
+	frag3 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, "")
+	if fragActive(frag3, "SUB1") || frag3.block != emitDefaultBlock() {
+		t.Fatalf("without retained state the policy must drop: %v", frag3.active)
+	}
+
+	// distinct event: fresh fetch legitimately carries no rules -> the option
+	// drops by design even though a last-good policy is retained
+	noRules := "proxies:\n  - {name: Finland, type: vless}\n"
+	frag4 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(noRules)}, state)
+	if fragActive(frag4, "SUB1") || frag4.block != emitDefaultBlock() {
+		t.Fatalf("legitimate rules removal must drop the option despite retention: %v", frag4.active)
+	}
+
+	// a parse hiccup also falls back to the retained policy
+	frag5 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte("rules: [unclosed\n")}, state)
+	if !fragActive(frag5, "SUB1") || frag5.digest() != frag1.digest() {
+		t.Fatalf("fresh parse failure must keep the last working policy: %v", frag5.active)
+	}
+
+	// failed cycles never touch the retained content
+	retained2, ok := retainedLastGood(state, "SUB1")
+	if !ok || !bytes.Equal(retained2, []byte(sub1Doc)) {
+		t.Fatal("failures must not modify the retained content")
+	}
+
+	// a later good fetch refreshes the retention; a following failure then
+	// keeps the NEW policy, not the historical one
+	good2 := "rules:\n  - DOMAIN,other.test,REJECT\n  - MATCH,DIRECT\n"
+	frag6 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(good2)}, state)
+	if !fragActive(frag6, "SUB1") {
+		t.Fatalf("fresh good content must activate: %v", frag6.active)
+	}
+	if retained3, ok := retainedLastGood(state, "SUB1"); !ok || !bytes.Equal(retained3, []byte(good2)) {
+		t.Fatal("the refreshed content must be retained")
+	}
+	frag7 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
+	if !fragActive(frag7, "SUB1") || frag7.digest() != frag6.digest() {
+		t.Fatal("the follow-up failure must keep the refreshed last working policy")
+	}
+}
+
+// The retained content is re-mapped through the ordinary pipeline; if it no
+// longer maps (e.g. the template name universe changed), the provider
+// contributes nothing and the double failure is logged distinctly.
+func TestRetainedContentAlsoUnmappable(t *testing.T) {
+	aliasBase := `
+proxy-providers:
+  SUB1:
+    type: http
+    url: https://panel.example.com/sub1
+  SUB2:
+    type: http
+    url: https://provider.example.com/sub2
+proxy-groups:
+  - name: ALIASGROUP
+    type: select
+    proxies: [DIRECT]
+`
+	envWithAlias := mustEnv(t, aliasBase)
+	goodDoc := "rules:\n  - DST-PORT,53,ALIASGROUP\n  - MATCH,DIRECT\n"
+	state := t.TempDir()
+	frag1 := buildFragment(envWithAlias, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
+	if !fragActive(frag1, "SUB1") {
+		t.Fatalf("good content must map against the alias env: %v", frag1.active)
+	}
+
+	// the template no longer knows ALIASGROUP: the cache (and the retained
+	// last-good content, which holds the same doc) both fail there
+	env := mustEnv(t, strings.Replace(aliasBase, "proxy-groups:\n  - name: ALIASGROUP\n    type: select\n    proxies: [DIRECT]\n", "", 1))
+	frag2 := buildFragment(env, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
+	if fragActive(frag2, "SUB1") || frag2.block != emitDefaultBlock() {
+		t.Fatalf("content that cannot map anywhere must not stay active: %v", frag2.active)
+	}
+	found := false
+	for _, n := range frag2.notes {
+		if strings.Contains(n, "retained last working policy is also unmappable") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("double failure must be logged distinctly: %v", frag2.notes)
+	}
+}
+
+// --------------------------------------------------------------------------
+// L1: nested map keys are always quoted, so a crafted field from a
+// subscription cannot corrupt the generated YAML structure.
+// --------------------------------------------------------------------------
+
+func TestNestedMapKeysQuoted(t *testing.T) {
+	out := strings.Join(yamlFieldLines(2, "header", map[string]any{
+		"a: [b": "x",
+		"c\nd":  map[string]any{"e: f": true},
+	}), "\n")
+
+	var back map[string]any
+	if err := yaml.Unmarshal([]byte(out), &back); err != nil {
+		t.Fatalf("crafted nested keys must keep the YAML parseable: %v\n--- out ---\n%s", err, out)
+	}
+	h, ok := back["header"].(map[string]any)
+	if !ok {
+		t.Fatalf("header must stay a map:\n%s", out)
+	}
+	if _, ok := h["a: [b"]; !ok {
+		t.Fatalf("crafted key must survive the round trip:\n%s", out)
+	}
+	child, ok := h["c\nd"].(map[string]any)
+	if !ok {
+		t.Fatalf("crafted nested map must survive:\n%s", out)
+	}
+	if v, ok := child["e: f"].(bool); !ok || !v {
+		t.Fatalf("crafted grandchild key must survive:\n%s", out)
 	}
 }
