@@ -1,0 +1,570 @@
+package main
+
+import (
+	"bytes"
+	"crypto/md5"
+	"encoding/hex"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+var subIndexRe = regexp.MustCompile(`^SUB(\d+)$`)
+
+const (
+	routingGroupName  = "ROUTING"
+	localRematchName  = "ROUTING LOCAL"
+	localSubRuleKey   = "LOCAL"
+	rematchNamePrefix = "ROUTING "
+	poolGroupSuffix   = " POOL"
+	altPoolSuffix     = " PROXY"
+)
+
+// builtinTargets are rule-target adapters that always exist in Mihomo's
+// proxies map (config/config.go of the pinned v1.19.33).
+var builtinTargets = map[string]bool{
+	"DIRECT": true, "REJECT": true, "REJECT-DROP": true,
+	"COMPATIBLE": true, "PASS": true, "PASS-RULE": true, "GLOBAL": true,
+}
+
+// defaultTemplateRules mirrors the `rules:` block of the container default
+// template (also documented in the comment above $SUBPOLICY_BLOCK in
+// mihomo-fs/etc/mihomo_preset/template/default_config.yaml). The generation
+// test asserts that the template comment and this const stay in sync so that
+// Shape A (no subscription rules) preserves today's behavior byte for byte.
+var defaultTemplateRules = []string{
+	"AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443",
+	"IN-NAME,tun-in,SELECTOR",
+	"IN-NAME,mixed-in,SELECTOR",
+	"MATCH,GLOBAL",
+}
+
+// templateGroups are the proxy-group names of the shipped default template;
+// fallback name universe when no base config exists.
+var templateGroups = []string{"SELECTOR", "AUTO", "FALLBACK", "MANUAL", "LOADBALANCE", "QUIC UDP 443", "GLOBAL"}
+
+// unsupportedRuleTypes reference structures the import cannot provide.
+var unsupportedRuleTypes = map[string]bool{
+	"SUB-RULE":     true,
+	"REMATCH-NAME": true,
+}
+
+// allowedImportGroupTypes: relay chains and provider-referencing groups
+// cannot be reproduced from a subscription body alone.
+var allowedImportGroupTypes = map[string]bool{
+	"select": true, "url-test": true, "fallback": true, "load-balance": true,
+}
+
+// groupKeptFields are group options copied verbatim into the imported group.
+var groupKeptFields = []string{
+	"icon", "filter", "exclude-filter", "exclude-type", "include-type",
+	"strategy", "tolerance", "lazy", "url", "interval", "timeout",
+	"max-failed-times", "expected-status", "disable-udp", "hidden",
+	"extra-intervals", "expected",
+}
+
+// rpKeptFields are rule-provider options copied verbatim into the import.
+var rpKeptFields = []string{"format", "interval", "proxy", "size-limit", "header"}
+
+// --------------------------------------------------------------------------
+// YAML models
+// --------------------------------------------------------------------------
+
+type baseConfig struct {
+	ProxyProviders map[string]map[string]any `yaml:"proxy-providers"`
+	ProxyGroups    []map[string]any          `yaml:"proxy-groups"`
+	Proxies        []map[string]any          `yaml:"proxies"`
+}
+
+// httpProvider is a subscription-shaped provider from the generated config.
+type httpProvider struct {
+	name string
+	url  string
+	path string // explicit cache path override, same semantics as Mihomo
+}
+
+// envInfo is the name universe imported policies must fit into.
+type envInfo struct {
+	localNames    map[string]bool // existing proxy/group names of the config
+	providerNames map[string]bool
+}
+
+func defaultEnvInfo() *envInfo {
+	env := &envInfo{
+		localNames:    map[string]bool{},
+		providerNames: map[string]bool{},
+	}
+	for _, name := range templateGroups {
+		env.localNames[name] = true
+	}
+	return env
+}
+
+func loadEnvInfo(buf []byte) (*envInfo, error) {
+	var cfg baseConfig
+	if err := yaml.Unmarshal(buf, &cfg); err != nil {
+		return nil, fmt.Errorf("yaml: %w", err)
+	}
+	env := defaultEnvInfo()
+	for _, p := range cfg.Proxies {
+		if name, ok := p["name"].(string); ok && name != "" {
+			env.localNames[name] = true
+		}
+	}
+	for _, g := range cfg.ProxyGroups {
+		if name, ok := g["name"].(string); ok && name != "" {
+			env.localNames[name] = true
+		}
+	}
+	for name := range cfg.ProxyProviders {
+		env.providerNames[name] = true
+	}
+	return env, nil
+}
+
+// httpProvidersFromBase extracts the HTTP providers (the subscriptions) from
+// the generated config. File providers are local sources without policy.
+func httpProvidersFromBase(buf []byte) ([]httpProvider, error) {
+	var cfg baseConfig
+	if err := yaml.Unmarshal(buf, &cfg); err != nil {
+		return nil, fmt.Errorf("yaml: %w", err)
+	}
+	var out []httpProvider
+	for name, pv := range cfg.ProxyProviders {
+		if typ, _ := pv["type"].(string); typ != "http" {
+			continue
+		}
+		url, _ := pv["url"].(string)
+		if url == "" {
+			continue
+		}
+		hp := httpProvider{name: name, url: url}
+		if path, ok := pv["path"].(string); ok && path != "" {
+			hp.path = path
+		}
+		out = append(out, hp)
+	}
+	sortProviders(out)
+	return out, nil
+}
+
+// --------------------------------------------------------------------------
+// subscription document (the provider cache content)
+// --------------------------------------------------------------------------
+
+type subscription struct {
+	proxyNames    map[string]bool
+	groups        map[string]map[string]any
+	ruleProviders map[string]map[string]any
+	rules         []string
+	hasRules      bool
+}
+
+func parseSubscription(buf []byte) (*subscription, error) {
+	var doc struct {
+		Proxies       []map[string]any          `yaml:"proxies"`
+		ProxyGroups   []map[string]any          `yaml:"proxy-groups"`
+		Rules         []string                  `yaml:"rules"`
+		RuleProviders map[string]map[string]any `yaml:"rule-providers"`
+	}
+	if err := yaml.Unmarshal(buf, &doc); err != nil {
+		return nil, fmt.Errorf("yaml: %w", err)
+	}
+	s := &subscription{
+		proxyNames:    map[string]bool{},
+		groups:        map[string]map[string]any{},
+		ruleProviders: map[string]map[string]any{},
+	}
+	for _, p := range doc.Proxies {
+		if name, ok := p["name"].(string); ok && name != "" {
+			s.proxyNames[name] = true
+		}
+	}
+	for _, g := range doc.ProxyGroups {
+		if name, ok := g["name"].(string); ok && name != "" {
+			s.groups[name] = g
+		}
+	}
+	for name, rp := range doc.RuleProviders {
+		s.ruleProviders[name] = rp
+	}
+	for _, r := range doc.Rules {
+		if strings.TrimSpace(r) != "" {
+			s.rules = append(s.rules, strings.TrimSpace(r))
+		}
+	}
+	s.hasRules = len(s.rules) > 0
+	return s, nil
+}
+
+// ruleTypeOf extracts the rule type token the way Mihomo truncates it.
+func ruleTypeOf(line string) string {
+	i := strings.Index(line, ",")
+	if i < 0 {
+		return strings.ToUpper(strings.TrimSpace(line))
+	}
+	return strings.ToUpper(strings.TrimSpace(line[:i]))
+}
+
+// --------------------------------------------------------------------------
+// policy extraction
+// --------------------------------------------------------------------------
+
+type rpOut struct {
+	lines []string // full entry block for rule-providers section
+}
+
+type policy struct {
+	provider             string
+	sub                  *subscription
+	resolvedRules        []string
+	canonicalKey         string // sub-rule key this policy feeds (own or dedup owner)
+	groups               []string
+	poolNeeded           bool
+	poolName             string
+	ruleProviders        []rpOut
+	visitedGroups        map[string]bool
+	usedRPPaths          map[string]bool
+	hasRuleProviderRules bool
+}
+
+// extractor maps imported names into the existing config namespace. All new
+// names share one taken-names set so the generated config never gets
+// duplicate names.
+type extractor struct {
+	env        *envInfo
+	takenNames map[string]bool
+}
+
+func newExtractor(env *envInfo) *extractor {
+	taken := map[string]bool{
+		routingGroupName: true,
+		localRematchName: true,
+		localSubRuleKey:  true,
+	}
+	for name := range env.localNames {
+		taken[name] = true
+	}
+	return &extractor{env: env, takenNames: taken}
+}
+
+func (e *extractor) takeName(name string) error {
+	if e.takenNames[name] {
+		return fmt.Errorf("name %q already in use", name)
+	}
+	e.takenNames[name] = true
+	return nil
+}
+
+// poolName resolves the group that represents one subscription's proxy pool,
+// avoiding collisions with existing names.
+func poolNameFor(env *envInfo, provider string) string {
+	if !env.localNames[provider] {
+		return provider
+	}
+	if !env.localNames[provider+poolGroupSuffix] {
+		return provider + poolGroupSuffix
+	}
+	return provider + altPoolSuffix
+}
+
+// mapTarget resolves an imported rule target against the config namespaces.
+func (e *extractor) mapTarget(p *policy, target string) (string, error) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", fmt.Errorf("empty target")
+	}
+	if builtinTargets[t] {
+		return t, nil
+	}
+	if e.env.localNames[t] {
+		// local template group (SELECTOR/AUTO/...) or locally defined proxy
+		return t, nil
+	}
+	if _, ok := p.sub.groups[t]; ok {
+		if err := e.importGroup(p, t); err != nil {
+			return "", err
+		}
+		return p.provider + " " + t, nil
+	}
+	if p.sub.proxyNames[t] {
+		// a rule routes directly at one server of this subscription: the
+		// (statically expressible) stand-in is the whole pool of that
+		// subscription, since the server subset may change on every refresh.
+		if p.poolName == "" {
+			p.poolName = poolNameFor(e.env, p.provider)
+			if err := e.takeName(p.poolName); err != nil {
+				return "", err
+			}
+		}
+		p.poolNeeded = true
+		return p.poolName, nil
+	}
+	return "", fmt.Errorf("target %q is neither builtin, nor local, nor part of subscription %s", t, p.provider)
+}
+
+// ruleTargetRemap locates and rewrites the target slot of a rule line with
+// the same splitting rules as rules/common.ParseRulePayload of Mihomo
+// v1.19.33, preserving type, payload, params and their order.
+func ruleTargetRemap(line string, remap func(string) (string, error)) (string, error) {
+	items := strings.Split(strings.TrimSpace(line), ",")
+	for i := range items {
+		items[i] = strings.TrimSpace(items[i])
+	}
+	if len(items) == 0 || items[0] == "" {
+		return "", fmt.Errorf("empty rule")
+	}
+	tp := strings.ToUpper(items[0])
+	var idx int
+	switch tp {
+	case "MATCH":
+		if len(items) < 2 {
+			return "", fmt.Errorf("MATCH rule needs a target")
+		}
+		idx = 1 // extra trailing items are kept verbatim, same as Mihomo
+	case "NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX", "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX":
+		idx = len(items) - 1 // target is the last element (no params)
+	default:
+		if len(items) < 3 {
+			return "", fmt.Errorf("rule needs type,payload,target")
+		}
+		if items[1] == "" {
+			return "", fmt.Errorf("missing payload for %s rule", tp)
+		}
+		idx = 2
+	}
+	mapped, err := remap(items[idx])
+	if err != nil {
+		return "", err
+	}
+	items[idx] = mapped
+	return strings.Join(items, ","), nil
+}
+
+// remapRule maps one imported rule line into the generated namespace.
+func (e *extractor) remapRule(p *policy, line string) (string, error) {
+	tp := ruleTypeOf(line)
+	if unsupportedRuleTypes[tp] {
+		return "", fmt.Errorf("rule type %s is not supported in imported policies", tp)
+	}
+	if tp == "RULE-SET" {
+		items := strings.Split(strings.TrimSpace(line), ",")
+		for i := range items {
+			items[i] = strings.TrimSpace(items[i])
+		}
+		if len(items) < 3 {
+			return "", fmt.Errorf("RULE-SET rule needs name and target")
+		}
+		ns, err := e.importRuleProvider(p, items[1])
+		if err != nil {
+			return "", err
+		}
+		items[1] = ns
+		line = strings.Join(items, ",")
+		p.hasRuleProviderRules = true
+	}
+	return ruleTargetRemap(line, func(target string) (string, error) {
+		return e.mapTarget(p, target)
+	})
+}
+
+// importGroup closes the dependency graph of a subscription proxy-group and
+// appends its namespaced emission entry.
+func (e *extractor) importGroup(p *policy, origName string) error {
+	if p.visitedGroups[origName] {
+		return nil
+	}
+	def, ok := p.sub.groups[origName]
+	if !ok {
+		return fmt.Errorf("group %q not found in subscription %s", origName, p.provider)
+	}
+	ns := p.provider + " " + origName
+	typ, _ := def["type"].(string)
+	if !allowedImportGroupTypes[typ] {
+		return fmt.Errorf("group %q has unsupported type %q", origName, typ)
+	}
+	if _, ok := def["use"]; ok {
+		return fmt.Errorf("group %q references proxy-providers (use); imported policies cannot deliver provider files", origName)
+	}
+	if v, ok := def["include-all"]; ok {
+		if b, _ := v.(bool); b {
+			return fmt.Errorf("group %q uses include-all, which would pull internal adapters into the imported policy", origName)
+		}
+	}
+	p.visitedGroups[origName] = true
+	if err := e.takeName(ns); err != nil {
+		return err
+	}
+
+	rawProxies, _ := def["proxies"].([]any)
+	kept, needUse := []string{}, false
+	for _, raw := range rawProxies {
+		item := fmt.Sprintf("%v", raw)
+		switch {
+		case item == "" || item == "<nil>":
+			continue
+		case builtinTargets[item], e.env.localNames[item]:
+			kept = append(kept, item)
+		default:
+			if _, ok := p.sub.groups[item]; ok {
+				if err := e.importGroup(p, item); err != nil {
+					return err
+				}
+				kept = append(kept, p.provider+" "+item)
+				continue
+			}
+			if p.sub.proxyNames[item] {
+				needUse = true // group becomes provider-backed
+				continue
+			}
+			return fmt.Errorf("group %q references unknown name %q", origName, item)
+		}
+	}
+	if len(kept) == 0 && !needUse {
+		return fmt.Errorf("group %q has no proxies", origName)
+	}
+
+	lines := []string{"  - name: " + yamlString(ns), "    type: " + typ}
+	if len(kept) > 0 {
+		lines = append(lines, "    proxies:")
+		for _, name := range kept {
+			lines = append(lines, "      - "+yamlString(name))
+		}
+	}
+	if needUse {
+		lines = append(lines, "    use:", "      - "+p.provider)
+	}
+	for _, field := range groupKeptFields {
+		if v, ok := def[field]; ok && v != nil && v != "" && v != false {
+			lines = append(lines, yamlFieldLines(4, field, v)...)
+		}
+	}
+	p.groups = append(p.groups, strings.Join(lines, "\n"))
+	return nil
+}
+
+// importRuleProvider namespaces an imported rule-provider and gives its
+// cache file an explicit path inside the container so imported fetches can
+// never clobber local files or other subscriptions.
+func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
+	def, ok := p.sub.ruleProviders[name]
+	if !ok {
+		return "", fmt.Errorf("rule-provider %q not found in subscription %s", name, p.provider)
+	}
+	ns := p.provider + " " + name
+	if err := e.takeName(ns); err != nil {
+		return "", err
+	}
+
+	typ, _ := def["type"].(string)
+	if typ == "" {
+		if url, _ := def["url"].(string); url != "" {
+			typ = "http"
+		} else {
+			typ = "file"
+		}
+	}
+	if typ != "http" {
+		return "", fmt.Errorf("rule-provider %q is %q-typed; only http rule-providers can be imported", name, typ)
+	}
+	behavior, _ := def["behavior"].(string)
+	if behavior == "" {
+		return "", fmt.Errorf("rule-provider %q misses behavior", name)
+	}
+	url, _ := def["url"].(string)
+	if url == "" {
+		return "", fmt.Errorf("rule-provider %q misses url", name)
+	}
+
+	declared, _ := def["path"].(string)
+	base := ""
+	if declared != "" {
+		if i := strings.LastIndexAny(declared, `/\`); i >= 0 {
+			declared = declared[i+1:]
+		}
+		declared = safeName(declared)
+		if declared != "" && declared != "." && declared != ".." {
+			base = declared
+		}
+	}
+	if base == "" {
+		base = safeName(name) + ".yaml"
+	}
+	if p.usedRPPaths[base] {
+		base = safeName(name) + "-" + shortHash(url) + ".yaml"
+	}
+	p.usedRPPaths[base] = true
+	full := "rules/" + safeName(p.provider) + "/" + base
+
+	entry := []string{
+		"  " + yamlString(ns) + ":",
+		"    type: " + typ,
+		"    behavior: " + behavior,
+	}
+	for _, field := range rpKeptFields {
+		if v, ok := def[field]; ok && v != nil && v != "" && v != 0 {
+			entry = append(entry, yamlFieldLines(4, field, v)...)
+		}
+	}
+	entry = append(entry, "    url: "+yamlString(url), "    path: "+yamlString(full))
+	p.ruleProviders = append(p.ruleProviders, rpOut{lines: entry})
+	return ns, nil
+}
+
+// buildPolicy maps a whole subscription policy. It fails when any imported
+// element cannot be represented in the generated config; the caller then
+// keeps the last working policy for that subscription.
+func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, error) {
+	p := &policy{
+		provider:      provider,
+		sub:           sub,
+		visitedGroups: map[string]bool{},
+		usedRPPaths:   map[string]bool{},
+	}
+	var hasMatch bool
+	for _, line := range sub.rules {
+		mapped, err := e.remapRule(p, line)
+		if err != nil {
+			return nil, fmt.Errorf("rule %q: %w", line, err)
+		}
+		if ruleTypeOf(mapped) == "MATCH" {
+			hasMatch = true
+		}
+		p.resolvedRules = append(p.resolvedRules, mapped)
+	}
+	if !hasMatch {
+		// explicit nonrecursive local path: traffic unmatched by imported
+		// rules follows the template default route (GLOBAL) instead of
+		// falling back into the DISPATCH loop (which would recurse).
+		p.resolvedRules = append(p.resolvedRules, "MATCH,GLOBAL")
+	}
+	if p.canonicalKey == "" {
+		p.canonicalKey = provider
+	}
+	return p, nil
+}
+
+func readCache(content []byte) (*subscription, error) {
+	trimmed := bytes.TrimSpace(content)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("cache file is empty")
+	}
+	return parseSubscription(trimmed)
+}
+
+// providerCachePath mirrors constant/path.go GetPathByHash("proxies", url):
+// an http proxy-provider without an explicit path caches its fetched body at
+// <homedir>/proxies/<md5(hex-of-url)>. The add_provider block of the
+// entrypoint never emits a path, so this always applies here. The file is
+// owned and written by Mihomo's own fetch — read-only reuse, no second
+// download, and it is written only after a successful proxy parse.
+func providerCachePath(workdir string, provider httpProvider) string {
+	if provider.path != "" {
+		return provider.path
+	}
+	sum := md5.Sum([]byte(provider.url))
+	return filepath.Join(workdir, "proxies", hex.EncodeToString(sum[:]))
+}

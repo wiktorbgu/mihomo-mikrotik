@@ -1,0 +1,399 @@
+// Command subpolicy maintains routing policies that subscriptions carry in
+// their existing proxy-provider fetches.
+//
+//	subpolicy build  - extract current policies into fragment files (boot)
+//	subpolicy watch  - keep the generated config aligned with the provider
+//	                   caches owned by the running Mihomo (no extra downloads)
+//
+// Both modes are marker-gated: they act only on templates that contain the
+// $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS placeholders.
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+	}
+	switch os.Args[1] {
+	case "build":
+		os.Exit(runBuild(os.Args[2:]))
+	case "watch":
+		os.Exit(runWatch(os.Args[2:]))
+	default:
+		usage()
+	}
+}
+
+func usage() {
+	fmt.Fprintf(os.Stderr, "usage: subpolicy build|watch [flags]\n")
+	os.Exit(2)
+}
+
+func logf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "%s [subpolicy] %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+}
+
+// --------------------------------------------------------------------------
+// options
+// --------------------------------------------------------------------------
+
+type options struct {
+	template   string
+	workdir    string
+	configName string
+	outDir     string
+	interval   time.Duration
+	testBin    string
+	noApply    bool
+	noValidate bool // only for tests without the Mihomo binary
+}
+
+func newOptions() options {
+	workdir := getenv("WORKDIR", "/etc/mihomo")
+	configName := getenv("CONFIG", "default_config.yaml")
+	return options{
+		workdir:    workdir,
+		configName: configName,
+		outDir:     filepath.Join(workdir, ".subpolicy"),
+		interval:   10 * time.Second,
+		testBin:    "mihomo",
+	}
+}
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func (o *options) configPath() string {
+	return filepath.Join(o.workdir, o.configName)
+}
+
+func (o *options) addFlags(fs *flag.FlagSet) {
+	fs.StringVar(&o.template, "template", o.template, "template file (must contain the $SUBPOLICY_BLOCK marker)")
+	fs.StringVar(&o.workdir, "workdir", o.workdir, "Mihomo home directory")
+	fs.StringVar(&o.configName, "config-name", o.configName, "generated config file name")
+	fs.StringVar(&o.outDir, "out", o.outDir, "fragment output directory (build)")
+	fs.DurationVar(&o.interval, "interval", o.interval, "cache poll interval (watch)")
+	fs.StringVar(&o.testBin, "test-bin", o.testBin, "Mihomo binary used for -t validation")
+	fs.BoolVar(&o.noApply, "no-apply", false, "generate and validate, but never rename or PUT (tests)")
+	fs.BoolVar(&o.noValidate, "no-validate", false, "skip mihomo -t (tests without a Mihomo binary)")
+}
+
+// --------------------------------------------------------------------------
+// build mode: run once at container boot, before the entrypoint envsubst
+// --------------------------------------------------------------------------
+
+func runBuild(args []string) int {
+	opts := newOptions()
+	fs := flag.NewFlagSet("build", flag.ContinueOnError)
+	opts.addFlags(fs)
+	if fs.Parse(args) != nil {
+		return 2
+	}
+	if opts.template == "" {
+		logf("build needs -template (the template used by envsubst)")
+		return 2
+	}
+	tplBytes, err := os.ReadFile(opts.template)
+	if err != nil {
+		logf("template %s not readable: %v", opts.template, err)
+		return 1
+	}
+
+	// Shape A (default block) fixes the stable name universe (template groups
+	// + builtins + locally defined proxies) and the provider list without
+	// masking name collisions with previously emitted policy artifacts.
+	providers, env, err := shapeAState(tplBytes)
+	if err != nil {
+		logf("template state: %v", err)
+		return 1
+	}
+	caches := readCaches(opts.workdir, providers)
+	frag := buildFragment(env, providers, caches)
+	for _, n := range frag.notes {
+		logf("%s", n)
+	}
+
+	if err := os.MkdirAll(opts.outDir, 0o755); err != nil {
+		logf("cannot create fragment dir %s: %v", opts.outDir, err)
+		return 1
+	}
+	blockPath := filepath.Join(opts.outDir, "block")
+	groupsPath := filepath.Join(opts.outDir, "groups")
+	if err := os.WriteFile(blockPath, []byte(frag.block), 0o644); err != nil {
+		logf("cannot write %s: %v", blockPath, err)
+		return 1
+	}
+	if err := os.WriteFile(groupsPath, []byte(frag.groups), 0o644); err != nil {
+		logf("cannot write %s: %v", groupsPath, err)
+		return 1
+	}
+	if len(frag.active) > 0 {
+		logf("boot: subscription policies active: %s", strings.Join(frag.active, ","))
+	}
+	return 0
+}
+
+// shapeAState derives providers and local names from the default template
+// expansion (no policy active).
+func shapeAState(tplBytes []byte) ([]httpProvider, *envInfo, error) {
+	shapeA, err := runGenerate(os.Environ(), tplBytes, emitDefaultBlock(), "")
+	if err != nil {
+		return nil, nil, fmt.Errorf("envsubst: %w", err)
+	}
+	env, err := loadEnvInfo(shapeA)
+	if err != nil {
+		return nil, nil, fmt.Errorf("shape A config: %w", err)
+	}
+	providers, err := httpProvidersFromBase(shapeA)
+	if err != nil {
+		return nil, nil, fmt.Errorf("providers: %w", err)
+	}
+	return providers, env, nil
+}
+
+func readCaches(workdir string, providers []httpProvider) map[string][]byte {
+	caches := map[string][]byte{}
+	for _, pv := range providers {
+		if buf, err := os.ReadFile(providerCachePath(workdir, pv)); err == nil {
+			caches[pv.name] = buf
+		}
+	}
+	return caches
+}
+
+// --------------------------------------------------------------------------
+// watch mode
+// --------------------------------------------------------------------------
+
+func runWatch(args []string) int {
+	opts := newOptions()
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	opts.addFlags(fs)
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if opts.template == "" {
+		opts.template = getenv("TEMPLATE_FILE", "")
+	}
+	if opts.template == "" {
+		logf("watch needs -template or $TEMPLATE_FILE")
+		return 2
+	}
+	tplBytes, err := os.ReadFile(opts.template)
+	if err != nil {
+		logf("template %s not readable: %v", opts.template, err)
+		return 1
+	}
+	if !markerSet(tplBytes) {
+		logf("template %s misses $SUBPOLICY_BLOCK; policies are not managed", opts.template)
+		return 0
+	}
+
+	logf("watching provider caches every %s (config %s)", opts.interval, opts.configPath())
+	if !bytes.Contains(tplBytes, []byte("$SUBPOLICY_GROUPS")) {
+		logf("template %s misses $SUBPOLICY_GROUPS; dispatcher groups cannot be injected", opts.template)
+	}
+	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
+	for {
+		if err := r.cycle(tplBytes); err != nil {
+			logf("cycle failed: %v", err)
+		}
+		time.Sleep(opts.interval)
+	}
+}
+
+// markerSet reports whether the template carries the policy placeholders.
+func markerSet(tplBytes []byte) bool {
+	return bytes.Contains(tplBytes, []byte("$SUBPOLICY_BLOCK"))
+}
+
+type regenerator struct {
+	opts         options
+	lastApplied  string // digest of the fragment successfully activated
+	lastFragment string // digest last seen (change-detection for notes)
+	pending      string // digest renamed to disk but not yet accepted by the API
+	warnedFile   map[string]bool
+}
+
+// cycle regenerates, validates and (when changed) activates the config once.
+func (r *regenerator) cycle(tplBytes []byte) error {
+	cfgPath := r.opts.configPath()
+	current, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !r.warnedFile[cfgPath] {
+			r.warnedFile[cfgPath] = true
+			logf("config %s not readable yet: %v", cfgPath, err)
+		}
+		return nil
+	}
+	delete(r.warnedFile, cfgPath)
+
+	// the stable namespace and provider list always come from Shape A
+	providers, env, err := shapeAState(tplBytes)
+	if err != nil {
+		return fmt.Errorf("shape A: %w", err)
+	}
+	caches := readCaches(r.opts.workdir, providers)
+	frag := buildFragment(env, providers, caches)
+
+	if frag.digest() != r.lastFragment {
+		r.lastFragment = frag.digest()
+		for _, n := range frag.notes {
+			logf("%s", n)
+		}
+	}
+
+	generated, err := r.generate(tplBytes, frag)
+	if err != nil {
+		return fmt.Errorf("generate: %w", err)
+	}
+
+	tmpPath := cfgPath + ".subpolicy-tmp"
+
+	if bytes.Equal(generated, current) {
+		_ = os.Remove(tmpPath)
+		if frag.digest() == r.pending {
+			// activation previously failed after the file was replaced;
+			// retry the reload without touching the file again
+			if r.opts.noApply {
+				return nil
+			}
+			if err := r.reload(cfgPath); err != nil {
+				return fmt.Errorf("reload retry: %w", err)
+			}
+			logf("config reloaded (retry): %s", strings.Join(frag.active, ","))
+			r.lastApplied = frag.digest()
+		}
+		// otherwise the running config already matches the file bytes
+		r.lastApplied = frag.digest()
+		return nil
+	}
+
+	if err := os.WriteFile(tmpPath, generated, 0o644); err != nil {
+		return fmt.Errorf("write candidate: %w", err)
+	}
+
+	if !r.opts.noValidate {
+		out, err := r.validate(tmpPath)
+		if err != nil {
+			_ = os.Remove(tmpPath)
+			logf("validation rejected the new config: %v%s", err, tail(out, 2000))
+			return nil // keep the last working policy active and on disk
+		}
+	}
+	if r.opts.noApply {
+		return nil
+	}
+
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		return fmt.Errorf("activate config file: %w", err)
+	}
+	if err := r.reload(cfgPath); err != nil {
+		r.pending = frag.digest() // PUT failed; retry on the next cycle
+		return fmt.Errorf("reload (config file updated, Mihomo still runs the previous config): %w", err)
+	}
+	logf("config reloaded: %s", reloadSummary(frag))
+	r.lastApplied = frag.digest()
+	r.pending = ""
+	return nil
+}
+
+func reloadSummary(frag fragment) string {
+	if len(frag.active) == 0 {
+		return "no subscription carries rules (template policy)"
+	}
+	return "policies: " + strings.Join(frag.active, ",")
+}
+
+// runGenerate runs envsubst exactly like the entrypoint does, only with the
+// two policy placeholders refreshed.
+func runGenerate(env []string, tplBytes []byte, block, groups string) ([]byte, error) {
+	cmd := exec.Command("envsubst")
+	cmd.Env = append(env, "SUBPOLICY_BLOCK="+block, "SUBPOLICY_GROUPS="+groups)
+	cmd.Stdin = bytes.NewReader(tplBytes)
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func (r *regenerator) generate(tplBytes []byte, frag fragment) ([]byte, error) {
+	return runGenerate(os.Environ(), tplBytes, frag.block, frag.groups)
+}
+
+// validate runs `mihomo -t` on the candidate config before activation.
+func (r *regenerator) validate(path string) (string, error) {
+	bin, err := exec.LookPath(r.opts.testBin)
+	if err != nil {
+		return "", fmt.Errorf("mihomo binary %q not found", r.opts.testBin)
+	}
+	var out bytes.Buffer
+	cmd := exec.Command(bin, "-t", "-d", r.opts.workdir, "-f", path)
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err != nil {
+		return out.String(), err
+	}
+	return out.String(), nil
+}
+
+// reload asks the running Mihomo to apply the updated config file (full
+// reload without restart; DNS/listeners/TUN are patched from the config).
+func (r *regenerator) reload(path string) error {
+	port := getenv("UI_PORT", "9090")
+	secret := os.Getenv("UI_SECRET")
+
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%s/configs", port)
+	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(fmt.Sprintf(`{"path":%q}`, abs)))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if secret != "" {
+		req.Header.Set("Authorization", "Bearer "+secret)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		buf := new(bytes.Buffer)
+		_, _ = buf.ReadFrom(resp.Body)
+		return fmt.Errorf("PUT %s returned %s: %s", url, resp.Status, tail(buf.String(), 500))
+	}
+	return nil
+}
+
+func tail(s string, n int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) > n {
+		s = s[len(s)-n:]
+	}
+	return "; details: " + s
+}
