@@ -84,14 +84,27 @@ $PROVIDERS_LIST
       - PASS
       - REJECT
 
+  # subscription routing policies: dispatcher group and imported
+  # proxy-groups are injected here by subpolicy (empty without them)
+$SUBPOLICY_GROUPS
+
 listeners:
   - name: mixed-in
     type: mixed
     port: $MIXED_PORT
 $TUN_IN_AUTOCONFIG
 
-rules:
-  - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
-  - IN-NAME,tun-in,SELECTOR
-  - IN-NAME,mixed-in,SELECTOR
-  - MATCH,GLOBAL
+##### subscription routing policies (managed by subpolicy) #####
+# This placeholder is expanded by envsubst. Without any subscription carrying
+# routing rules it stays identical to the plain rules block below (kept in
+# mihomo-subpolicy defaultTemplateRules and asserted in sync by a test):
+# rules:
+#   - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
+#   - IN-NAME,tun-in,SELECTOR
+#   - IN-NAME,mixed-in,SELECTOR
+#   - MATCH,GLOBAL
+# When HTTP subscriptions (SUB*, SRV* URLs) deliver `rules` with the proxies,
+# subpolicy expands it into a dispatcher: proxies (REMATCH outbounds),
+# sub-rules and rules [MATCH,ROUTING]. The ROUTING group then switches which
+# subscription policy governs the traffic, selection persists in the UI.
+$SUBPOLICY_BLOCK

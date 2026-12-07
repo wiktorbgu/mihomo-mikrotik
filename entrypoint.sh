@@ -807,9 +807,39 @@ export PROVIDERS_BLOCK
 export PROVIDERS_LIST
 export HWID
 
+### SUBPOLICY: политики маршрутизации из подписок (#11)
+# Извлечение/слияние политик делает helper /usr/bin/subpolicy, собранный в образе.
+# Он читает только кэш уже скачанных HTTP-подписок (без повторных загрузок и новых
+# ENV): подписка, в которой есть rules, получает собственный набор правил, а выбор
+# активной политики выполняется на этапе рантайма группой ROUTING в веб-панели.
+SUBPOLICY_BLOCK=""
+SUBPOLICY_GROUPS=""
+if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+  if /usr/bin/subpolicy build -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -out "$WORKDIR/.subpolicy"; then
+    if [ -s "$WORKDIR/.subpolicy/block" ]; then
+      SUBPOLICY_BLOCK="$(cat "$WORKDIR/.subpolicy/block")"
+      [ -s "$WORKDIR/.subpolicy/groups" ] && SUBPOLICY_GROUPS="$(cat "$WORKDIR/.subpolicy/groups")"
+      if grep -qF 'target-sub-rule' "$WORKDIR/.subpolicy/block"; then
+          log "subpolicy: subscription routing policies prepared (see ROUTING group)"
+      fi
+    fi
+  fi
+fi
+
+export SUBPOLICY_BLOCK
+export SUBPOLICY_GROUPS
+
 # если это шаблон, заполняем переменными конфиг файл
 if [ "${ENVSUBST:-1}" -eq 1 ]; then
   envsubst < "$TEMPLATE_FILE" > "$WORKDIR/$CONFIG"
+fi
+
+# фоновый наблюдатель subpolicy: перечитывает кэш подписок и применяет обновлённые
+# правила через перезагрузку конфигурации Mihomo (PUT /configs) без перезапуска
+# контейнера. Частота скачиваний остаётся PROVIDER_INTERVAL самих подписок;
+# наблюдатель лишь замечает свежие кэши (проверка каждые 10 секунд, чтение локальных файлов).
+if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+  /usr/bin/subpolicy watch -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -interval 10s &
 fi
 
 CMD_MIHOMO="${@:-"-d $WORKDIR -f $WORKDIR/$CONFIG"}"

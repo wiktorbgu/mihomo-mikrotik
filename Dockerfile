@@ -113,6 +113,14 @@ RUN mkdir -p build/usr/bin build/etc && \
 COPY entrypoint.sh build/
 COPY mihomo-fs build/
 
+# helper контейнера: политики маршрутизации из подписок (#11).
+# Отдельный Go-модуль (переиспользует yaml v3.0.5 из кэша сборки mihomo),
+# только читает кэш подписок и валидирует конфиг через mihomo -t.
+COPY mihomo-subpolicy/ /src/subpolicy/
+RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
+    go build -C /src/subpolicy -trimpath -ldflags "-w -s -buildid=" -o /tmp/build/usr/bin/subpolicy . && \
+    ( /tmp/build/usr/bin/subpolicy >/dev/null 2>&1; test $? -eq 2 )
+
 RUN set -eux; \
     case "$TARGETARCH-$TARGETVARIANT" in \
         amd64-*) HPWNR_ASSET="hpwnr-linux-x86_64" ;; \
