@@ -149,7 +149,22 @@ RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
         [ "$mach" -eq "$ELF_MACHINE" ] || { \
             echo "ARCH MISMATCH: $BIN is not built for $TARGETARCH"; exit 1; \
         }; \
-    done
+    done; \
+    # GOARM-вариант (v5/v7) не различается e_machine: сверяем записанную в
+    # бинарнике buildinfo через 'go version -m'.
+    if [ "$TARGETARCH" = "arm" ]; then \
+        case "$TARGETVARIANT" in \
+            v5) WANT_GOARM="build	GOARM=5" ;; \
+            "" | v6 | v7) WANT_GOARM="build	GOARM=7" ;; \
+            *) echo "unsupported arm variant: $TARGETVARIANT"; exit 1 ;; \
+        esac; \
+        for BIN in /tmp/build/usr/bin/mihomo /tmp/build/usr/bin/subpolicy; do \
+            go version -m "$BIN" | grep -Fq "$WANT_GOARM" || { \
+                echo "GOARM MISMATCH: $BIN without $WANT_GOARM"; exit 1; \
+            }; \
+            echo "GOARM buildinfo ok: $BIN ($WANT_GOARM)"; \
+        done; \
+    fi
 
 RUN set -eux; \
     case "$TARGETARCH-$TARGETVARIANT" in \
