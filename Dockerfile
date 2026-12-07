@@ -131,8 +131,12 @@ RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
         export GOARCH=$TARGETARCH; \
     fi; \
     export GOOS=$TARGETOS; \
-    echo "subpolicy cross-build: GOARCH=${GOARCH} GOOS=${GOOS} GOARM=${GOARM-}"; \
-    go build -C /src/subpolicy -trimpath -ldflags "-w -s -buildid=" -o /tmp/build/usr/bin/subpolicy .; \
+    # CGO_ENABLED=0, как у сборки mihomo: с дефолтом CGO_ENABLED=1
+    # (в образе есть gcc) бинарник линкуется динамически с musl, а финальный
+    # armv5-образ на базе debian использует glibc — там 'subpolicy build'
+    # падал бы на каждом старте; статический бинарник не зависит от libc.
+    echo "subpolicy cross-build: CGO_ENABLED=0 GOARCH=${GOARCH} GOOS=${GOOS} GOARM=${GOARM-}"; \
+    CGO_ENABLED=0 go build -C /src/subpolicy -trimpath -ldflags "-w -s -buildid=" -o /tmp/build/usr/bin/subpolicy .; \
     # sanity: ELF e_machine обязан соответствовать ЦЕЛЕВОЙ платформе
     # (62=x86-64, 183=aarch64, 40=arm). Прежняя проверка "$BIN; test $? -eq 2"
     # валидировала только build-native архитектуру и не ловила amd64-бинарник
