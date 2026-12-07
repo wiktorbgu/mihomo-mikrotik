@@ -67,6 +67,8 @@ export DNS_NAMESERVER=$'\n    - "system"'
 export DNS_PROXY_SERVER_NAMESERVER=$'\n    - "system"'
 export DNS_FAKE_IP_RANGE=198.18.0.0/15 DNS_FAKE_IP_TTL=1 DNS_FAKE_IP_FILTER_MODE=blacklist
 export DNS_FAKE_IP_FILTER="" LOADBALANCE_STRATEGY=consistent-hashing
+# the suites boot "exactly like the entrypoint": the enabled subpolicy branch
+export IMPORT_RULES=1
 export PROVIDER_INTERVAL=2
 # pools are intentionally dead in this suite (refused health checks): under
 # the corrected automatic-choice rule (eligibility requires a measured

@@ -812,9 +812,10 @@ export HWID
 # Он читает только кэш уже скачанных HTTP-подписок (без повторных загрузок и новых
 # ENV): подписка, в которой есть rules, получает собственный набор правил, а выбор
 # активной политики выполняется на этапе рантайма группой ROUTING в веб-панели.
+# Импорт правил opt-in: включён только при IMPORT_RULES=1, иначе поведение мастера (без helper).
 SUBPOLICY_BLOCK=""
 SUBPOLICY_GROUPS=""
-if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
   SUBPOLICY_BUILD_ERR=""
   if ! /usr/bin/subpolicy build -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -out "$WORKDIR/.subpolicy"; then
     # сборка может упасть, но helper обязан оставить дефолтный блок правил
@@ -836,6 +837,16 @@ if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLI
     log "subpolicy: no rules block could be generated (build failed, no fallback file); refusing a rules-free config"
     exit 1
   fi
+elif [ "${IMPORT_RULES:-0}" != "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+  # плейсхолдер несёт секцию rules целиком — пустое значение оставило бы конфиг без правил
+  SUBPOLICY_BLOCK=$(cat <<'SUBPOLICY_DEFAULT_RULES'
+rules:
+  - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
+  - IN-NAME,tun-in,SELECTOR
+  - IN-NAME,mixed-in,SELECTOR
+  - MATCH,GLOBAL
+SUBPOLICY_DEFAULT_RULES
+)
 fi
 
 export SUBPOLICY_BLOCK
@@ -850,7 +861,7 @@ fi
 # правила через перезагрузку конфигурации Mihomo (PUT /configs) без перезапуска
 # контейнера. Частота скачиваний остаётся PROVIDER_INTERVAL самих подписок;
 # наблюдатель лишь замечает свежие кэши (проверка каждые 10 секунд, чтение локальных файлов).
-if [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
   /usr/bin/subpolicy watch -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -interval 10s &
 fi
 

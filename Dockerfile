@@ -265,7 +265,8 @@ ENV DISABLE_NFTABLES=1 \
     FIND_PROCESS_MODE="off" \
     STORE_SELECTED="true" \
     UNIFIED_DELAY="true" \
-    LOADBALANCE_STRATEGY="consistent-hashing"
+    LOADBALANCE_STRATEGY="consistent-hashing" \
+    IMPORT_RULES="0"
 
 RUN case "$TARGETPLATFORM" in \
         "linux/arm/v5") \

@@ -320,7 +320,43 @@ $(cat "$WORK/shapeB1/groups")" \
 $(cat "$WORK/shapeB3/groups")"
 
 # ---------------------------------------------------------------------------
-# 4. degraded boot: any `subpolicy build` failure must emit the unchanged
+# 4. IMPORT_RULES gate: rule import is opt-in. With the gate closed (any value
+#    other than 1) the boot must not invoke the helper at all and must keep
+#    master parity even when the subscription caches carry rules — the
+#    $SUBPOLICY_BLOCK placeholder carries the whole rules: section, so the
+#    entrypoint's disabled branch emits the template rules block itself.
+# ---------------------------------------------------------------------------
+DISABLED_BLOCK="$(sed -n "/<<'SUBPOLICY_DEFAULT_RULES'/,/^SUBPOLICY_DEFAULT_RULES\$/p" "$REPO/entrypoint.sh" | sed '1d;$d')"
+[[ -n "$DISABLED_BLOCK" ]] || { echo "FAIL: disabled default rules block not found in entrypoint.sh"; exit 1; }
+
+PROVIDERS_OF "$URL1" "$URL2"
+cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
+cp "$WORK/sub2.yaml" "$(cache_for "$URL2")"
+# the helper is deliberately NOT invoked here: with rule-bearing caches a
+# helper build would emit the ROUTING dispatcher, which parity forbids
+expect_eq "IMPORT_RULES unset keeps master parity with rule-bearing subscriptions" \
+  "$(envsubst_with "$DISABLED_BLOCK" "" < "$TEMPLATE" | normalize)" "$BASELINE"
+
+envsubst_with "$DISABLED_BLOCK" "" < "$TEMPLATE" > "$WORK/gate-off.yaml"
+python3 - "$WORK/gate-off.yaml" <<'EOF'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+assert cfg["rules"] == [
+    "AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443",
+    "IN-NAME,tun-in,SELECTOR",
+    "IN-NAME,mixed-in,SELECTOR",
+    "MATCH,GLOBAL",
+], cfg["rules"]
+assert "sub-rules" not in cfg and "rule-providers" not in cfg, sorted(cfg)
+group_names = {g["name"] for g in cfg["proxy-groups"]}
+assert not [n for n in group_names if n == "ROUTING" or n.startswith("ROUTING ")], sorted(group_names)
+assert not [n for n in group_names if n.startswith("SUB")], sorted(group_names)
+assert set(cfg["proxy-providers"]) == {"SUB1", "SUB2"}, cfg["proxy-providers"]
+print("ok: gate-disabled cold start (no ROUTING group, no sub-rules, template rules only)")
+EOF
+
+# ---------------------------------------------------------------------------
+# 5. degraded boot: any `subpolicy build` failure must emit the unchanged
 #    default template rules block (parity fallback), never an empty block
 # ---------------------------------------------------------------------------
 DEGRADED="$WORK/degraded-out"
@@ -335,7 +371,7 @@ expect_eq "degraded fallback equals the Shape A default block" \
   "$(cat "$DEGRADED/block")" "$(cat "$WORK/shapeA/block")"
 
 # ---------------------------------------------------------------------------
-# 5. validation with the real Mihomo binary when available
+# 6. validation with the real Mihomo binary when available
 # ---------------------------------------------------------------------------
 if [[ -n "$MIHOMO_BIN" ]] && command -v "$MIHOMO_BIN" >/dev/null 2>&1; then
   "$MIHOMO_BIN" -t -d "$WORKDIR" -f "$SHAPE_B_CFG" >/dev/null
