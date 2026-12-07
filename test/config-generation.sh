@@ -1,0 +1,330 @@
+#!/usr/bin/env bash
+# Local config-generation verification for subscription routing policies
+# (issue #11). Runs the real template + helper pipeline and asserts:
+#   1. no subscription rules  -> generated config is byte-equivalent to the
+#      master template expansion (Shape A parity, the issue invariant);
+#   2. two subscriptions with different policies -> dispatcher config with
+#      every imported target resolvable (structural checks via python);
+#   3. rule-provider namespacing, server-target pool, deterministic regen;
+#   4. mihomo -t accepts the generated configs (when a mihomo binary exists).
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+HELPER="${HELPER:-$REPO/mihomo-subpolicy/subpolicy}"
+TEMPLATE="$REPO/mihomo-fs/etc/mihomo_preset/template/default_config.yaml"
+MIHOMO_BIN="${MIHOMO_BIN:-}"
+
+if [[ ! -x "$HELPER" ]]; then
+  (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
+fi
+
+WORK="$(mktemp -d /tmp/opencode/subpolicy-test.XXXXXX)"
+trap 'rm -rf "$WORK"' EXIT
+export CONFIG="default_config.yaml"
+export WORKDIR="$WORK/work/etc/mihomo"
+mkdir -p "$WORKDIR"
+
+URL1="https://panel.example.com/mihomo/subid1"
+URL2="https://provider.example.com/subscription2"
+URLN="https://plain.example.com/subscription-norules"
+
+apply_config_env() { # template ENV defaults from the Dockerfile
+  export EXTERNAL_CONTROLLER_ADDRESS=0.0.0.0 UI_PORT=19090 EXTERNAL_UI_URL=""
+  export UI_SECRET="" UNIFIED_DELAY=true LOG_LEVEL=info IPV6=true
+  export FIND_PROCESS_MODE=off TCP_CONCURRENT=true KEEP_ALIVE_IDLE=60
+  export KEEP_ALIVE_INTERVAL=30 STORE_SELECTED=true
+  export HEALTH_CHECK_ENABLE=false HEALTH_CHECK_URL="https://www.gstatic.com/generate_204" \
+         HEALTH_CHECK_INTERVAL=60 HEALTH_CHECK_TIMEOUT=5000 HEALTH_CHECK_LAZY=true \
+         HEALTH_CHECK_EXPECTED_STATUS=204
+  export TOLERANCE=10 MIXED_PORT=1080 TUN_STACK=mips TUN_INET4_ADDRESS=198.19.0.1/30
+  export TUN_INET6_ADDRESS=fdfe:dcba:9876::1/126 TUN_AUTO_REDIRECT=true
+  export TUN_AUTO_DETECT_INTERFACE=true TUN_AUTO_ROUTE=true TUN_DISABLE_ICMP_FORWARDING=true
+  export EXTERNAL_UI_PATH=ui TUN_IN_AUTOCONFIG=""
+  export DNS_ENABLE=true DNS_CACHE_ALGORITHM=arc DNS_PREFER_H3=false DNS_USE_SYSTEM_HOSTS=true
+  export DNS_RESPECT_RULES=true DNS_LISTEN=0.0.0.0:53 DNS_BOOTSTRAP=system DNS=system
+  # list variables arrive pre-expanded by the entrypoint's format_yaml_list
+  export DNS_DEFAULT_NAMESERVER=$'\n    - "system"'
+  export DNS_NAMESERVER=$'\n    - "system"'
+  export DNS_PROXY_SERVER_NAMESERVER=$'\n    - "system"'
+  export DNS_FAKE_IP_RANGE=198.18.0.0/15 DNS_FAKE_IP_TTL=1 DNS_FAKE_IP_FILTER_MODE=blacklist
+  export DNS_FAKE_IP_FILTER="" LOADBALANCE_STRATEGY=consistent-hashing
+}
+apply_config_env
+PROVIDERS_BLOCK="" PROVIDERS_LIST=""; export PROVIDERS_BLOCK PROVIDERS_LIST
+
+PROVIDERS_OF() { # (url...) -> exported $PROVIDERS_BLOCK / $PROVIDERS_LIST
+  local block="" list="" name url i=0
+  for url in "$@"; do
+    i=$((i + 1))
+    case $i in
+      1) name="SUB1" ;;
+      2) name="SUB2" ;;
+      *) name="SUB$i" ;;
+    esac
+    block+="  ${name}:
+    type: http
+    url: \"${url}\"
+    interval: 3600
+"
+    list+="      - ${name}
+"
+  done
+  export PROVIDERS_BLOCK="$block"
+  export PROVIDERS_LIST="$list"
+}
+
+helper_build() { # (outdir)
+  apply_config_env "$1"
+  "$HELPER" build -template "$TEMPLATE" -workdir "$WORKDIR" \
+    -config-name "$CONFIG" -out "$1" >/dev/null 2>&1
+}
+
+envsubst_with() { # (block groups); input must be piped
+  env SUBPOLICY_BLOCK="$1" SUBPOLICY_GROUPS="$2" envsubst
+}
+
+expect_eq() { # (label got want)
+  if [[ "$2" != "$3" ]]; then
+    echo "FAIL $1" >&2
+    diff <(echo "$3") <(echo "$2") | head -40 >&2
+    exit 1
+  fi
+  echo "ok: $1"
+}
+
+normalize() { sed 's/[[:space:]]*$//' | sed 's/^[[:space:]]*#.*$//' | grep -v '^[[:space:]]*$' || true; }
+
+cache_for() { # (url) -> provider cache path under $WORKDIR
+  local url="$1" sum
+  sum="$(printf '%s' "$url" | md5sum | cut -d' ' -f1)"
+  mkdir -p "$WORKDIR/proxies"
+  printf '%s/proxies/%s' "$WORKDIR" "$sum"
+}
+
+# ---------------------------------------------------------------------------
+# 1. Shape A parity: helper build without rules keeps today's output
+# ---------------------------------------------------------------------------
+PROVIDERS_OF "$URL1" "$URL2"
+helper_build "$WORK/shapeA"
+BLOCK_A="$(cat "$WORK/shapeA/block")"
+GROUPS_A="$(cat "$WORK/shapeA/groups")"
+[[ "$BLOCK_A" == *'rules:'* && "$BLOCK_A" == *'MATCH,GLOBAL'* ]]
+[[ -z "$GROUPS_A" ]]
+
+MASTER_TEMPLATE="$(git -C "$REPO" show master:mihomo-fs/etc/mihomo_preset/template/default_config.yaml)"
+BASELINE="$(printf '%s' "$MASTER_TEMPLATE" | envsubst_with "" "" | normalize)"
+SHAPE_A="$(envsubst_with "$BLOCK_A" "$GROUPS_A" < "$TEMPLATE" | normalize)"
+expect_eq "Shape A parity with master template expansion" "$SHAPE_A" "$BASELINE"
+
+# ---------------------------------------------------------------------------
+# fixtures
+# ---------------------------------------------------------------------------
+cat > "$WORK/sub1.yaml" <<'EOF'
+proxies:
+  - name: SUB1-One
+    type: vless
+    server: 10.11.0.1
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000001
+  - name: SUB1-Two
+    type: vless
+    server: 10.11.0.2
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000002
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - "Auto select"
+      - DIRECT
+  - name: Auto select
+    type: url-test
+    proxies:
+      - SUB1-One
+      - SUB1-Two
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+rules:
+  - DOMAIN,example.test,PROXY
+  - MATCH,PROXY
+EOF
+
+cat > "$WORK/sub2.yaml" <<'EOF'
+proxies:
+  - name: SUB2-One
+    type: vless
+    server: 10.12.0.1
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+rules:
+  - DOMAIN,example.test,REJECT
+  - MATCH,DIRECT
+EOF
+
+cat > "$WORK/norules.yaml" <<'EOF'
+proxies:
+  - name: NORULES-One
+    type: vless
+    server: 10.13.0.1
+    port: 443
+    uuid: 22222222-2222-2222-2222-222222222222
+EOF
+
+# ---------------------------------------------------------------------------
+# 2. Shape B: two subscriptions with different routing policies
+# ---------------------------------------------------------------------------
+PROVIDERS_OF "$URL1" "$URL2"
+cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
+cp "$WORK/sub2.yaml" "$(cache_for "$URL2")"
+
+helper_build "$WORK/shapeB"
+BLOCK_B="$(cat "$WORK/shapeB/block")"
+GROUPS_B="$(cat "$WORK/shapeB/groups")"
+[[ "$BLOCK_B" == *'MATCH,ROUTING'* ]]
+[[ "$GROUPS_B" == *'"ROUTING"'* ]]
+
+SHAPE_B_CFG="$WORK/work/etc/mihomo/default_config.yaml"
+printf '%s\n' "$(envsubst_with "$BLOCK_B" "$GROUPS_B" < "$TEMPLATE")" > "$SHAPE_B_CFG"
+
+python3 - "$SHAPE_B_CFG" <<'EOF'
+import sys, yaml
+
+cfg = yaml.safe_load(open(sys.argv[1]))
+
+# dispatcher shape
+assert cfg["rules"] == ["MATCH,ROUTING"], cfg["rules"]
+sub_rules = cfg["sub-rules"]
+for key in ("SUB1", "SUB2", "LOCAL"):
+    assert key in sub_rules, f"missing sub-rule set {key}"
+assert sub_rules["LOCAL"] == [
+    "AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443",
+    "IN-NAME,tun-in,SELECTOR",
+    "IN-NAME,mixed-in,SELECTOR",
+    "MATCH,GLOBAL",
+], sub_rules["LOCAL"]
+
+proxies = {p["name"]: p for p in cfg["proxies"]}
+for provider in ("SUB1", "SUB2"):
+    rematch = proxies[f"ROUTING {provider}"]
+    assert rematch["type"] == "rematch", rematch
+    assert rematch["target-sub-rule"] in sub_rules, (rematch, sub_rules)
+assert proxies["ROUTING LOCAL"]["target-sub-rule"] == "LOCAL"
+
+groups = {g["name"]: g for g in cfg["proxy-groups"]}
+routing = groups["ROUTING"]
+assert routing["type"] == "select"
+for option in routing["proxies"]:
+    assert option in proxies or option in groups, option
+
+# every target of every imported rule must resolve in this config
+valid = set(proxies) | set(groups) | {"DIRECT", "REJECT", "REJECT-DROP",
+                                      "COMPATIBLE", "PASS", "PASS-RULE", "GLOBAL"}
+for key, rules in sub_rules.items():
+    for rule in rules:
+        parts = [p.strip() for p in rule.split(",")]
+        tp = parts[0].upper()
+        if tp in ("NOT", "OR", "AND", "SUB-RULE", "DOMAIN-REGEX",
+                  "PROCESS-NAME-REGEX", "PROCESS-PATH-REGEX"):
+            target = parts[-1]
+        elif tp == "MATCH":
+            target = parts[1]
+        else:
+            target = parts[2]
+        assert target in valid, f"unresolved target {target} in sub-rule {key}: {rule}"
+
+# imported group + provider-pool semantics
+assert "SUB1 PROXY" in groups, sorted(groups)
+assert "SUB1 Auto select" in groups, sorted(groups)
+inner = groups["SUB1 Auto select"]
+assert inner["use"] == ["SUB1"], inner          # server refs -> provider pool
+outer = groups["SUB1 PROXY"]
+assert "SUB1 Auto select" in outer["proxies"] and "DIRECT" in outer["proxies"], outer
+
+# template sections preserved
+for name in ("SELECTOR", "AUTO", "FALLBACK", "MANUAL", "LOADBALANCE", "QUIC UDP 443"):
+    assert name in groups, sorted(groups)
+assert groups["LOADBALANCE"]["type"] == "load-balance"
+providers = cfg["proxy-providers"]
+assert providers["SUB1"]["url"] == "https://panel.example.com/mihomo/subid1"
+assert "SUB1 ads" not in cfg.get("rule-providers", {})
+assert cfg["dns"]["enable"] is True and cfg["dns"]["respect-rules"] is True
+assert cfg["listeners"]
+assert list(sys.argv) == [sys.argv[0], sys.argv[1]]
+print("ok: Shape B structural checks")
+EOF
+
+# rule-provider import + server-target pool appear when the policy uses them
+cat > "$WORK/sub1b.yaml" <<'EOF'
+proxies:
+  - name: SUB1-One
+    type: vless
+    server: 10.11.0.1
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000001
+rules:
+  - RULE-SET,ads,REJECT
+  - DOMAIN,server.test,SUB1-One
+  - MATCH,PROXY
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies:
+      - SUB1-One
+rule-providers:
+  ads:
+    behavior: domain
+    format: yaml
+    url: https://example.com/ads-list.yaml
+    path: ./rules/a/ads-list.yaml
+    interval: 21600
+EOF
+cp "$WORK/sub1b.yaml" "$(cache_for "$URL1")"
+helper_build "$WORK/shapeB2"
+envsubst_with "$(cat "$WORK/shapeB2/block")" "$(cat "$WORK/shapeB2/groups")" < "$TEMPLATE" > "$WORK/shapeB2.yaml"
+python3 - "$WORK/shapeB2.yaml" <<'EOF'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+rps = cfg["rule-providers"]
+assert "SUB1 ads" in rps, rps
+assert rps["SUB1 ads"]["url"] == "https://example.com/ads-list.yaml"
+assert rps["SUB1 ads"]["path"] == "rules/SUB1/ads-list.yaml", rps["SUB1 ads"]
+assert rps["SUB1 ads"]["behavior"] == "domain"
+groups = {g["name"]: g for g in cfg["proxy-groups"]}
+assert "SUB1" in groups and groups["SUB1"]["use"] == ["SUB1"], groups      # pool
+assert "DOMAIN,server.test,SUB1" in cfg["sub-rules"]["SUB1"], cfg["sub-rules"]["SUB1"]
+assert "RULE-SET,SUB1 ads,REJECT" in cfg["sub-rules"]["SUB1"]
+print("ok: rule-provider namespace and server-target pool")
+EOF
+
+# restore fixture sub1
+cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
+
+# ---------------------------------------------------------------------------
+# 3. no-rules subscription stays Shape A; regeneration is deterministic
+# ---------------------------------------------------------------------------
+PROVIDERS_OF "$URLN"
+cp "$WORK/norules.yaml" "$(cache_for "$URLN")"
+helper_build "$WORK/shapeC"
+[[ "$(cat "$WORK/shapeC/block")" == *'MATCH,GLOBAL'* ]]
+[[ -z "$(cat "$WORK/shapeC/groups")" ]]
+
+PROVIDERS_OF "$URL1" "$URL2"
+cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
+cp "$WORK/sub2.yaml" "$(cache_for "$URL2")"
+helper_build "$WORK/shapeB1"
+helper_build "$WORK/shapeB3"
+expect_eq "regeneration is deterministic" \
+  "$(cat "$WORK/shapeB1/block")
+$(cat "$WORK/shapeB1/groups")" \
+  "$(cat "$WORK/shapeB3/block")
+$(cat "$WORK/shapeB3/groups")"
+
+# ---------------------------------------------------------------------------
+# 4. validation with the real Mihomo binary when available
+# ---------------------------------------------------------------------------
+if [[ -n "$MIHOMO_BIN" ]] && command -v "$MIHOMO_BIN" >/dev/null 2>&1; then
+  "$MIHOMO_BIN" -t -d "$WORKDIR" -f "$SHAPE_B_CFG" >/dev/null
+  echo "ok: mihomo -t accepted the Shape B config"
+fi
+
+echo "PASS test/config-generation.sh"
