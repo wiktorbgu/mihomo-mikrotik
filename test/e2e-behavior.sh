@@ -65,9 +65,10 @@ export DNS_PROXY_SERVER_NAMESERVER=$'\n    - "system"'
 export DNS_FAKE_IP_RANGE=198.18.0.0/15 DNS_FAKE_IP_TTL=1 DNS_FAKE_IP_FILTER_MODE=blacklist
 export DNS_FAKE_IP_FILTER="" LOADBALANCE_STRATEGY=consistent-hashing
 export PROVIDER_INTERVAL=2
-# pools are intentionally dead in this suite (refused health checks): the
-# automatic ROUTING controller then never finds live candidates and must not
-# switch anything while the policy-level scenarios below run
+# pools are intentionally dead in this suite (refused health checks): under
+# the corrected automatic-choice rule (eligibility requires a measured
+# latency) the ROUTING controller cannot switch here even when a provider
+# refetch briefly exposes alive-but-untested nodes
 export HEALTH_CHECK_ENABLE=true HEALTH_CHECK_URL="http://127.0.0.1:9/generate_204" \
        HEALTH_CHECK_INTERVAL=1 HEALTH_CHECK_TIMEOUT=5000 HEALTH_CHECK_LAZY=false \
        HEALTH_CHECK_EXPECTED_STATUS=204
@@ -321,8 +322,13 @@ echo "$NOW" | grep -q "now=ROUTING SUB1" || {
   echo "FAIL: selection must fall back to SUB1 after SUB2 lost its rules"; exit 1; }
 echo "ok: rules removed -> option dropped, selection fell back deterministically"
 
+# the corrected eligibility makes the dead-pool scenario deterministic:
+# alive pools without measured health-check data are logged as the reason
+# for keeping the selection instead of ever being taken as the auto choice
+wait_for "no measured health-check data" 10
+
 # the automatic ROUTING controller must not have applied any selection here:
-# every pool is deliberately dead (no live candidates -> no switching)
+# every pool is deliberately dead and unmeasured pools are not eligible
 SELECT_APPLIES="$(grep -c 'selector: applied ROUTING' "$WORK/watch.log" 2>/dev/null || true)"
 [[ "$SELECT_APPLIES" == "0" ]] || {
   echo "FAIL: auto controller switched despite dead pools ($SELECT_APPLIES applies)"; exit 1; }

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -58,7 +59,13 @@ func TestAutoChoiceMeasuredBeatsUnmeasured(t *testing.T) {
 		pool("SUB2", 1, 900), // alive, slow measurement
 	})
 	if !ok || provider != "SUB2" || st.Best != 900 {
-		t.Fatalf("measured pool must win over unmeasured, got %s %+v", provider, st)
+		t.Fatalf("measured pool must win over unmeasured, got %s %+v ok=%v", provider, st, ok)
+	}
+	// corrected semantics: eligibility requires measured latency at all — a
+	// pool glimpsed alive right after a provider refetch (no health-check
+	// data yet) must not become the automatic choice
+	if p, _, ok := autoChoice([]poolStatus{pool("SUB1", 2, -1), pool("SUB2", 1, -1)}); ok {
+		t.Fatalf("alive without measured latency must not be eligible, got %s", p)
 	}
 }
 
@@ -212,6 +219,73 @@ func TestDecideNoLiveCandidatesKeepsSelection(t *testing.T) {
 	d, nrec := decideSelection(rec, "ROUTING SUB2", options3(), dead)
 	if d.Put != "" || rec != nrec || d.Reason == "" {
 		t.Fatalf("dead pools must freeze the selection with a logged reason, got %+v", d)
+	}
+}
+
+// corrected eligibility: alive pools without measured latency never drive
+// the automatic choice — the current selection is kept until data exists.
+func TestDecideAutoWaitsForMeasuredData(t *testing.T) {
+	unmeasured := map[string]poolStatus{
+		"SUB1": pool("SUB1", 2, -1),
+		"SUB2": pool("SUB2", 1, -1),
+	}
+	rec := selectionRecord{Applied: "ROUTING SUB1", Mode: "auto", Provider: "SUB1"}
+	d, nrec := decideSelection(rec, "ROUTING SUB1", options3(), unmeasured)
+	if d.Put != "" || rec != nrec {
+		t.Fatalf("alive-but-unmeasured pools must not drive an auto switch, got %+v", d)
+	}
+	if !strings.Contains(d.Reason, "no measured health-check data") {
+		t.Fatalf("the no-data steady state must be logged: %q", d.Reason)
+	}
+}
+
+// sticky-manual semantics are unchanged: alive counts for stickiness even
+// without measured latency.
+func TestDecideManualStickyWithoutMeasuredData(t *testing.T) {
+	pools := map[string]poolStatus{
+		"SUB1": pool("SUB1", 1, -1),
+		"SUB2": pool("SUB2", 1, 5),
+	}
+	rec := selectionRecord{Applied: "ROUTING SUB1", Mode: "manual", Provider: "SUB1"}
+	d, nrec := decideSelection(rec, "ROUTING SUB1", options3(), pools)
+	if d.Put != "" || rec != nrec {
+		t.Fatalf("manual pool alive without measured data must stay sticky, got %+v", d)
+	}
+}
+
+// takeover away from a dead manual pool likewise requires a measured
+// alternative: alive-but-unmeasured candidates are skipped.
+func TestDecideManualTakeoverWaitsForMeasuredAlternative(t *testing.T) {
+	pools := map[string]poolStatus{
+		"SUB1": pool("SUB1", 0, -1), // manual pool, died
+		"SUB2": pool("SUB2", 1, -1), // alive glimpse, no data
+	}
+	rec := selectionRecord{Applied: "ROUTING SUB1", Mode: "manual", Provider: "SUB1"}
+	d, nrec := decideSelection(rec, "ROUTING SUB1", options3(), pools)
+	if d.Put != "" || rec != nrec {
+		t.Fatalf("unmeasured alternative must not take over a dead manual pool, got %+v", d)
+	}
+	if !strings.Contains(d.Reason, "no measured health-check data") {
+		t.Fatalf("the kept-manual reason must state the missing data: %q", d.Reason)
+	}
+}
+
+// mixed takeover candidates: the unmeasured glimpse is skipped and the
+// measured pool wins the takeover.
+func TestDecideManualTakeoverPrefersMeasuredAlternative(t *testing.T) {
+	opts := []string{"ROUTING SUB1", "ROUTING SUB2", "ROUTING SUB3", "ROUTING LOCAL"}
+	pools := map[string]poolStatus{
+		"SUB1": pool("SUB1", 0, -1), // manual pool, died
+		"SUB2": pool("SUB2", 1, -1), // alive glimpse, no data
+		"SUB3": pool("SUB3", 1, 40), // alive, measured
+	}
+	rec := selectionRecord{Applied: "ROUTING SUB1", Mode: "manual", Provider: "SUB1"}
+	d, nrec := decideSelection(rec, "ROUTING SUB1", opts, pools)
+	if d.Put != "ROUTING SUB3" || nrec.Attempt != "ROUTING SUB3" || nrec.Mode != "auto" {
+		t.Fatalf("takeover must prefer the measured pool, got %+v", d)
+	}
+	if !strings.Contains(d.Reason, "manual pool SUB1 has no live nodes; automatic selection takes over") {
+		t.Fatalf("takeover reason wording changed: %q", d.Reason)
 	}
 }
 
