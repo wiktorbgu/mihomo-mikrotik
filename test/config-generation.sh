@@ -324,10 +324,32 @@ $(cat "$WORK/shapeB3/groups")"
 #    other than 1) the boot must not invoke the helper at all and must keep
 #    master parity even when the subscription caches carry rules — the
 #    $SUBPOLICY_BLOCK placeholder carries the whole rules: section, so the
-#    entrypoint's disabled branch emits the template rules block itself.
+#    entrypoint emits the template rules block itself: for the disabled gate,
+#    and, loudly, when the gate is enabled but the helper cannot run (no
+#    silent rules-free boot). The chain checks evaluate the REAL gate code
+#    extracted from entrypoint.sh, not a mirror of it.
 # ---------------------------------------------------------------------------
 DISABLED_BLOCK="$(sed -n "/<<'SUBPOLICY_DEFAULT_RULES'/,/^SUBPOLICY_DEFAULT_RULES\$/p" "$REPO/entrypoint.sh" | sed '1d;$d')"
 [[ -n "$DISABLED_BLOCK" ]] || { echo "FAIL: disabled default rules block not found in entrypoint.sh"; exit 1; }
+
+SUBPOLICY_SECTION="$(sed -n "/^### SUBPOLICY:/,/^export SUBPOLICY_GROUPS\$/p" "$REPO/entrypoint.sh")"
+[[ -n "$SUBPOLICY_SECTION" ]] || { echo "FAIL: SUBPOLICY gate section not found in entrypoint.sh"; exit 1; }
+[[ ! -x /usr/bin/subpolicy ]] || { echo "FAIL: /usr/bin/subpolicy must not exist on the test host (helper-masked case assumes absence)"; exit 1; }
+
+run_entrypoint_gate() { # (IMPORT_RULES) -> emitted $SUBPOLICY_BLOCK, real chain
+  (
+    set +e   # the entrypoint runs without errexit; its `cond && cmd` lines rely on that
+    export CONFIG="default_config.yaml" WORKDIR="$WORKDIR" TEMPLATE_FILE="$TEMPLATE" IMPORT_RULES="$1"
+    log() { :; }
+    eval "$SUBPOLICY_SECTION"
+    printf '%s' "$SUBPOLICY_BLOCK"
+  )
+}
+
+GATE_OFF_BLOCK="$(run_entrypoint_gate "")"
+GATE_HELPER_MASKED_BLOCK="$(run_entrypoint_gate 1)"
+expect_eq "real gate chain (unset) emits the template rules block" "$GATE_OFF_BLOCK" "$DISABLED_BLOCK"
+expect_eq "real gate chain (IMPORT_RULES=1, helper masked) falls through to the same block" "$GATE_HELPER_MASKED_BLOCK" "$DISABLED_BLOCK"
 
 PROVIDERS_OF "$URL1" "$URL2"
 cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
@@ -338,21 +360,23 @@ expect_eq "IMPORT_RULES unset keeps master parity with rule-bearing subscription
   "$(envsubst_with "$DISABLED_BLOCK" "" < "$TEMPLATE" | normalize)" "$BASELINE"
 
 envsubst_with "$DISABLED_BLOCK" "" < "$TEMPLATE" > "$WORK/gate-off.yaml"
-python3 - "$WORK/gate-off.yaml" <<'EOF'
+envsubst_with "$GATE_HELPER_MASKED_BLOCK" "" < "$TEMPLATE" > "$WORK/gate-masked.yaml"
+python3 - "$WORK/gate-off.yaml" "$WORK/gate-masked.yaml" <<'EOF'
 import sys, yaml
-cfg = yaml.safe_load(open(sys.argv[1]))
-assert cfg["rules"] == [
-    "AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443",
-    "IN-NAME,tun-in,SELECTOR",
-    "IN-NAME,mixed-in,SELECTOR",
-    "MATCH,GLOBAL",
-], cfg["rules"]
-assert "sub-rules" not in cfg and "rule-providers" not in cfg, sorted(cfg)
-group_names = {g["name"] for g in cfg["proxy-groups"]}
-assert not [n for n in group_names if n == "ROUTING" or n.startswith("ROUTING ")], sorted(group_names)
-assert not [n for n in group_names if n.startswith("SUB")], sorted(group_names)
-assert set(cfg["proxy-providers"]) == {"SUB1", "SUB2"}, cfg["proxy-providers"]
-print("ok: gate-disabled cold start (no ROUTING group, no sub-rules, template rules only)")
+for path in sys.argv[1:]:
+    cfg = yaml.safe_load(open(path))
+    assert cfg["rules"] == [
+        "AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443",
+        "IN-NAME,tun-in,SELECTOR",
+        "IN-NAME,mixed-in,SELECTOR",
+        "MATCH,GLOBAL",
+    ], (path, cfg["rules"])
+    assert "sub-rules" not in cfg and "rule-providers" not in cfg, sorted(cfg)
+    group_names = {g["name"] for g in cfg["proxy-groups"]}
+    assert not [n for n in group_names if n == "ROUTING" or n.startswith("ROUTING ")], (path, sorted(group_names))
+    assert not [n for n in group_names if n.startswith("SUB")], (path, sorted(group_names))
+    assert set(cfg["proxy-providers"]) == {"SUB1", "SUB2"}, (path, cfg["proxy-providers"])
+print("ok: gate-off and helper-masked cold starts (no ROUTING group, no sub-rules, template rules only)")
 EOF
 
 # ---------------------------------------------------------------------------

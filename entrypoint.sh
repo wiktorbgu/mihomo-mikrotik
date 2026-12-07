@@ -837,8 +837,10 @@ if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin
     log "subpolicy: no rules block could be generated (build failed, no fallback file); refusing a rules-free config"
     exit 1
   fi
-elif [ "${IMPORT_RULES:-0}" != "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
-  # плейсхолдер несёт секцию rules целиком — пустое значение оставило бы конфиг без правил
+elif [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+  # плейсхолдер несёт секцию rules целиком — пустое значение оставило бы конфиг без правил;
+  # сюда же попадает IMPORT_RULES=1 при неисполнимом helper: громкое предупреждение, тот же блок
+  [ "${IMPORT_RULES:-0}" = "1" ] && log "subpolicy: IMPORT_RULES=1 but /usr/bin/subpolicy is missing or not executable; using the plain template rules block"
   SUBPOLICY_BLOCK=$(cat <<'SUBPOLICY_DEFAULT_RULES'
 rules:
   - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
