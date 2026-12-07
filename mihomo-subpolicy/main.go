@@ -11,9 +11,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -223,15 +226,37 @@ func markerSet(tplBytes []byte) bool {
 }
 
 type regenerator struct {
-	opts         options
-	lastApplied  string // digest of the fragment successfully activated
-	lastFragment string // digest last seen (change-detection for notes)
-	pending      string // digest renamed to disk but not yet accepted by the API
-	warnedFile   map[string]bool
+	opts             options
+	lastApplied      string // digest of the fragment successfully activated
+	lastFragment     string // digest last seen (change-detection for notes)
+	pending          string // digest renamed to disk but not yet accepted by the API
+	selectorFails    int    // consecutive failed selector API reads (log dedupe)
+	lastSelectorNote string // last selector note logged (dedupe steady-state lines)
+	selCycleN        int    // selector evaluation counter (grace bookkeeping)
+	poolLastGood     map[string]poolStatus
+	poolLastAlive    map[string]int
+	warnedFile       map[string]bool
 }
 
-// cycle regenerates, validates and (when changed) activates the config once.
+// cycle regenerates, validates and (when changed) activates the config once,
+// then runs the ROUTING selection controller against the (possibly updated)
+// active config. Regen and selection failures are reported independently.
 func (r *regenerator) cycle(tplBytes []byte) error {
+	regenErr := r.regenCycle(tplBytes)
+	selErr := r.selectionCycle()
+	switch {
+	case regenErr != nil && selErr != nil:
+		return fmt.Errorf("regen: %v; selector: %v", regenErr, selErr)
+	case regenErr != nil:
+		return regenErr
+	default:
+		return selErr
+	}
+}
+
+// regenCycle is the rule/policy sync path (fragment generation, validation,
+// activation via PUT /configs).
+func (r *regenerator) regenCycle(tplBytes []byte) error {
 	cfgPath := r.opts.configPath()
 	current, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -313,6 +338,152 @@ func (r *regenerator) cycle(tplBytes []byte) error {
 	return nil
 }
 
+// --------------------------------------------------------------------------
+// ROUTING selection controller (automatic with sticky manual override)
+// --------------------------------------------------------------------------
+
+// selectionCycle evaluates the participating subscription pools and applies
+// the ROUTING selection decision. It runs after the rule/regen path so the
+// option list read from mihomo matches the active config. API failures are
+// non-fatal: no state changes, retried next cycle.
+func (r *regenerator) selectionCycle() error {
+	if r.opts.noApply {
+		return nil
+	}
+	group, err := r.apiGet("/proxies/" + urlPathEscape(routingGroupName))
+	if err != nil {
+		r.selectorFails++
+		if r.selectorFails == 1 {
+			logf("selector: routing group not readable yet (%v)", err)
+		}
+		return nil
+	}
+	r.selectorFails = 0
+	var groupInfo struct {
+		Now string   `json:"now"`
+		All []string `json:"all"`
+	}
+	if err := jsonUnmarshal(group, &groupInfo); err != nil {
+		return fmt.Errorf("routing group payload: %w", err)
+	}
+	now, options := groupInfo.Now, groupInfo.All
+	if now == "" || len(options) == 0 {
+		return nil // dispatcher not active (template policy governs)
+	}
+
+	// participant pools: every option that belongs to a subscription
+	r.selCycleN++
+	if r.poolLastGood == nil {
+		r.poolLastGood = map[string]poolStatus{}
+		r.poolLastAlive = map[string]int{}
+	}
+	pools := map[string]poolStatus{}
+	var providers []string
+	for _, option := range options {
+		p := optionProvider(option)
+		if p == "" || seenProvider(providers, p) {
+			continue
+		}
+		providers = append(providers, p)
+		status, perr := r.providerPool(p)
+		if perr != nil {
+			return fmt.Errorf("pool %s: %w", p, perr)
+		}
+		pools[p] = effectivePoolStatus(status, r.poolLastGood[p], r.selCycleN-r.poolLastAlive[p], aliveGraceCycles)
+		if status.Alive > 0 {
+			r.poolLastGood[p] = status
+			r.poolLastAlive[p] = r.selCycleN
+		}
+	}
+	if len(pools) == 0 {
+		return nil // ROUTING LOCAL only: nothing to evaluate
+	}
+
+	rec := loadSelectionState(filepath.Join(r.opts.outDir))
+	decision, nrec := decideSelection(rec, now, options, pools)
+
+	if decision.Put != "" {
+		if err := saveSelectionState(r.opts.outDir, nrec); err != nil {
+			return fmt.Errorf("selection state: %w", err)
+		}
+		req := fmt.Sprintf(`{"name":%q}`, decision.Put)
+		if err := r.apiPut("/proxies/"+urlPathEscape(routingGroupName), req); err != nil {
+			return fmt.Errorf("apply %s: %w", decision.Put, err)
+		}
+		nrec = confirmRecord(nrec)
+		if err := saveSelectionState(r.opts.outDir, nrec); err != nil {
+			return fmt.Errorf("selection state: %w", err)
+		}
+		logf("selector: applied %s (%s)", decision.Put, decision.Reason)
+		r.lastSelectorNote = ""
+		return nil
+	}
+	if rec == nrec {
+		if decision.Reason != "" && decision.Reason != r.lastSelectorNote {
+			logf("selector: %s", decision.Reason)
+			r.lastSelectorNote = decision.Reason
+		}
+		return nil
+	}
+	if err := saveSelectionState(r.opts.outDir, nrec); err != nil {
+		return fmt.Errorf("selection state: %w", err)
+	}
+	if decision.Reason != "" {
+		logf("selector: %s", decision.Reason)
+		r.lastSelectorNote = ""
+	}
+	return nil
+}
+
+// confirmRecord finalizes a successfully applied attempt.
+func confirmRecord(rec selectionRecord) selectionRecord {
+	rec.Applied = rec.Attempt
+	rec.Provider = optionProvider(rec.Attempt)
+	rec.Attempt = ""
+	rec.Mode = "auto"
+	return rec
+}
+
+// aliveGraceCycles: a pool seen alive recently keeps counting as live for a
+// few evaluations. Mihomo re-creates proxy entries on every provider refetch
+// (alive=false until the next health-check round), so instantaneous reads
+// briefly mark even healthy pools dead; the grace prevents reacting to that.
+const aliveGraceCycles = 3
+
+// effectivePoolStatus applies the alive grace to one instantaneous read.
+func effectivePoolStatus(observed, lastGood poolStatus, age, grace int) poolStatus {
+	if observed.Alive > 0 {
+		return observed
+	}
+	if grace >= 0 && age >= 0 && age <= grace && lastGood.Alive > 0 {
+		return lastGood
+	}
+	return observed
+}
+
+// providerPool reads one provider's pool status from the local API.
+func (r *regenerator) providerPool(provider string) (poolStatus, error) {
+	buf, err := r.apiGet("/providers/proxies/" + urlPathEscape(provider))
+	if err != nil {
+		// provider vanished from the API: contributes no live nodes
+		return poolStatus{Provider: provider, Best: -1}, nil
+	}
+	var info apiProvider
+	if err := jsonUnmarshal(buf, &info); err != nil {
+		return poolStatus{}, err
+	}
+	return poolFromAPI(info), nil
+}
+
+func seenProvider(list []string, p string) bool {
+	for _, x := range list {
+		if x == p {
+			return true
+		}
+	}
+	return false
+}
+
 func reloadSummary(frag fragment) string {
 	if len(frag.active) == 0 {
 		return "no subscription carries rules (template policy)"
@@ -358,17 +529,25 @@ func (r *regenerator) validate(path string) (string, error) {
 // reload asks the running Mihomo to apply the updated config file (full
 // reload without restart; DNS/listeners/TUN are patched from the config).
 func (r *regenerator) reload(path string) error {
-	port := getenv("UI_PORT", "9090")
-	secret := os.Getenv("UI_SECRET")
-
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
-	url := fmt.Sprintf("http://127.0.0.1:%s/configs", port)
-	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(fmt.Sprintf(`{"path":%q}`, abs)))
+	return r.apiPut("/configs", fmt.Sprintf(`{"path":%q}`, abs))
+}
+
+// apiDo performs one authenticated request against the local controller.
+func (r *regenerator) apiDo(method, path, body string) ([]byte, error) {
+	port := getenv("UI_PORT", "9090")
+	secret := os.Getenv("UI_SECRET")
+	url := fmt.Sprintf("http://127.0.0.1:%s%s", port, path)
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, url, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if secret != "" {
@@ -376,15 +555,34 @@ func (r *regenerator) reload(path string) error {
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusNoContent {
-		buf := new(bytes.Buffer)
-		_, _ = buf.ReadFrom(resp.Body)
-		return fmt.Errorf("PUT %s returned %s: %s", url, resp.Status, tail(buf.String(), 500))
+	buf := new(bytes.Buffer)
+	_, _ = buf.ReadFrom(resp.Body)
+	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusOK {
+		return buf.Bytes(), fmt.Errorf("%s %s returned %s: %s", method, path, resp.Status, tail(buf.String(), 500))
 	}
-	return nil
+	return buf.Bytes(), nil
+}
+
+func (r *regenerator) apiPut(path, body string) error {
+	_, err := r.apiDo(http.MethodPut, path, body)
+	return err
+}
+
+func (r *regenerator) apiGet(path string) ([]byte, error) {
+	return r.apiDo(http.MethodGet, path, "")
+}
+
+// jsonUnmarshal decodes a controller API payload.
+func jsonUnmarshal(buf []byte, v any) error {
+	return json.Unmarshal(buf, v)
+}
+
+// urlPathEscape escapes one path segment for the controller API.
+func urlPathEscape(s string) string {
+	return url.PathEscape(s)
 }
 
 func tail(s string, n int) string {

@@ -1,0 +1,274 @@
+// selection.go — automatic ROUTING selection controller.
+//
+// The watcher evaluates every subscription that contributes a ROUTING option
+// (provider-backed pools via the local mihomo REST API) and moves the
+// selector to the most suitable subscription: a pool with live (health
+// checked) nodes wins, ranked by the lowest best latency among its alive
+// nodes; ties are broken deterministically by ascending SUB number. Manual
+// choices made through the panel/API are honored (sticky) while that
+// subscription still has live nodes; when its pool dies the automatic
+// choice takes over. The controller's own applied selection is persisted in
+// a small file so external changes are distinguishable from self-applied
+// ones (crash-safe: temp file + rename, no new env).
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const selectionStateFile = "selection"
+
+// selectionRecord is the persisted controller state.
+type selectionRecord struct {
+	Applied  string `json:"applied"`            // option the controller last confirmed in place
+	Mode     string `json:"mode"`               // "auto" | "manual"
+	Provider string `json:"provider,omitempty"` // subscription behind Applied ("" = LOCAL)
+	Attempt  string `json:"attempt,omitempty"`  // option applied but not yet confirmed
+}
+
+func loadSelectionState(dir string) selectionRecord {
+	var rec selectionRecord
+	buf, err := os.ReadFile(filepath.Join(dir, selectionStateFile))
+	if err != nil {
+		return rec
+	}
+	_ = json.Unmarshal(buf, &rec) // corrupt state degrades to zero (re-initialized)
+	return rec
+}
+
+func saveSelectionState(dir string, rec selectionRecord) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	buf, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(dir, selectionStateFile+".tmp")
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, selectionStateFile))
+}
+
+// --------------------------------------------------------------------------
+// pool status (read-only REST API views)
+// --------------------------------------------------------------------------
+
+type delayRecord struct {
+	Delay int `json:"delay"`
+}
+
+type apiProxy struct {
+	Name    string        `json:"name"`
+	Alive   bool          `json:"alive"`
+	History []delayRecord `json:"history"`
+}
+
+type apiProvider struct {
+	Name    string     `json:"name"`
+	Proxies []apiProxy `json:"proxies"`
+}
+
+type poolStatus struct {
+	Provider string
+	Alive    int // nodes mihomo currently reports alive
+	Best     int // lowest latest delay among alive nodes; -1 = none measured
+}
+
+// measuredDelay returns the latest successful delay (0 entries are failed or
+// missing tests, mirroring mihomo's URLTest bookkeeping).
+func measuredDelay(p apiProxy) int {
+	for i := len(p.History) - 1; i >= 0; i-- {
+		if p.History[i].Delay > 0 {
+			return p.History[i].Delay
+		}
+	}
+	return -1
+}
+
+func poolFromAPI(p apiProvider) poolStatus {
+	st := poolStatus{Provider: p.Name, Best: -1}
+	for _, px := range p.Proxies {
+		if !px.Alive {
+			continue
+		}
+		st.Alive++
+		if d := measuredDelay(px); d >= 0 && (st.Best < 0 || d < st.Best) {
+			st.Best = d
+		}
+	}
+	return st
+}
+
+// --------------------------------------------------------------------------
+// pure decision core (unit tested without a running instance)
+// --------------------------------------------------------------------------
+
+// optionProvider maps a ROUTING option name to its subscription ("" for LOCAL).
+func optionProvider(option string) string {
+	if option == localRematchName {
+		return ""
+	}
+	return strings.TrimPrefix(option, rematchNamePrefix)
+}
+
+func selectionOption(provider string) string {
+	return rematchNamePrefix + provider
+}
+
+// autoChoice picks the most suitable subscription among pools with live
+// nodes: measured latency beats missing measurements, lower best latency
+// wins, ties break by subscription order (SUB numbers ascending).
+func autoChoice(pools []poolStatus) (provider string, status poolStatus, ok bool) {
+	found := false
+	var winner poolStatus
+	for _, st := range pools {
+		if st.Alive <= 0 {
+			continue
+		}
+		if !found || poolRankLess(st, winner) {
+			winner = st
+			found = true
+		}
+	}
+	if !found {
+		return "", poolStatus{}, false
+	}
+	return winner.Provider, winner, true
+}
+
+func poolRankLess(a, b poolStatus) bool {
+	ca, cb := a.Best >= 0, b.Best >= 0
+	if ca != cb {
+		return ca // measured pools first
+	}
+	if ca {
+		if a.Best != b.Best {
+			return a.Best < b.Best
+		}
+	}
+	return providerOrder(a.Provider) < providerOrder(b.Provider)
+}
+
+// selectionDecision is the outcome of one evaluation.
+type selectionDecision struct {
+	Put    string // option to apply ("" = none)
+	Reason string
+}
+
+// decideSelection is the sticky/auto state machine. `now` is the live
+// ROUTING option, `options` are the participating option names (as mihomo
+// reports them), `pools` the participating subscription statuses.
+func decideSelection(rec selectionRecord, now string, options []string, pools map[string]poolStatus) (selectionDecision, selectionRecord) {
+	optionSet := map[string]bool{}
+	for _, o := range options {
+		optionSet[o] = true
+	}
+	unchanged := func(reason string) (selectionDecision, selectionRecord) {
+		return selectionDecision{Reason: reason}, rec
+	}
+
+	// 0. no state yet: seed with what is live now (auto owns future switching)
+	if rec.Applied == "" {
+		return selectionDecision{Reason: "initialized selection state (auto): " + now},
+			selectionRecord{Applied: now, Mode: "auto", Provider: optionProvider(now)}
+	}
+
+	// 1. our own pending apply took effect -> confirm it
+	if rec.Attempt != "" && now == rec.Attempt {
+		nrec := rec
+		nrec.Applied = rec.Attempt
+		nrec.Provider = optionProvider(rec.Attempt)
+		nrec.Attempt = ""
+		nrec.Mode = "auto"
+		return selectionDecision{Reason: "controller selection confirmed: " + now}, nrec
+	}
+
+	// 2. the live selection differs from our applied one
+	if now != rec.Applied {
+		if optionSet[rec.Applied] {
+			// a genuine external change while our own option still exists
+			return selectionDecision{Reason: "adopted external selection " + now + " as manual (honored while its pool has live nodes)"},
+				selectionRecord{Applied: now, Mode: "manual", Provider: optionProvider(now)}
+		}
+		// our applied option disappeared (e.g. policy/rules removed): mihomo
+		// fell back mechanically, not a user choice
+		return selectionDecision{Reason: "applied selection disappeared; reconciled to automatic with " + now},
+			selectionRecord{Applied: now, Mode: "auto", Provider: optionProvider(now)}
+	}
+
+	// 3. live selection equals what we applied
+	if !optionSet[now] {
+		// defensive: option vanished while the group still reports it
+		return selectionDecision{Reason: "applied selection disappeared; reconciled to automatic with " + now},
+			selectionRecord{Applied: now, Mode: "auto", Provider: optionProvider(now)}
+	}
+	provider := rec.Provider
+
+	if rec.Mode == "manual" {
+		if provider == "" {
+			// LOCAL is not a subscription pool: nothing that can die
+			return unchanged("")
+		}
+		st, participating := pools[provider]
+		if participating && st.Alive <= 0 {
+			// manual pool is dead: automatic choice takes over
+			choice, cpool, ok := autoChoice(candidatesExcept(pools, provider))
+			if !ok {
+				return unchanged("manual pool " + provider + " has no live nodes but no other subscription is alive; keeping manual selection")
+			}
+			return selectionDecision{
+				Put: selectionOption(choice),
+				Reason: "manual pool " + provider + " has no live nodes; automatic selection takes over (" +
+					autoReason(cpool) + ")",
+			}, selectionRecord{Applied: rec.Applied, Mode: "auto", Provider: provider, Attempt: selectionOption(choice)}
+		}
+		// sticky: honored while the pool has live nodes
+		return unchanged("")
+	}
+
+	// 4. automatic selection
+	choice, cpool, ok := autoChoice(poolsList(pools))
+	if !ok {
+		// nothing is alive: keep the current selection (revisit next cycle)
+		return unchanged("no subscription pool currently has live nodes; selection unchanged")
+	}
+	if choice == provider && rec.Attempt == "" {
+		return unchanged("")
+	}
+	return selectionDecision{
+		Put:    selectionOption(choice),
+		Reason: autoReason(cpool),
+	}, selectionRecord{Applied: rec.Applied, Mode: "auto", Provider: provider, Attempt: selectionOption(choice)}
+}
+
+func autoReason(cpool poolStatus) string {
+	if cpool.Best >= 0 {
+		return fmt.Sprintf("auto: best latency %dms with %d alive node(s)", cpool.Best, cpool.Alive)
+	}
+	return fmt.Sprintf("auto: pool %s alive without latency data (%d nodes)", cpool.Provider, cpool.Alive)
+}
+
+func candidatesExcept(pools map[string]poolStatus, skip string) []poolStatus {
+	var out []poolStatus
+	for p, st := range pools {
+		if p == skip {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+func poolsList(pools map[string]poolStatus) []poolStatus {
+	out := make([]poolStatus, 0, len(pools))
+	for _, st := range pools {
+		out = append(out, st)
+	}
+	return out
+}
