@@ -29,7 +29,10 @@ MIHOMO_BIN="${MIHOMO_BIN:?set MIHOMO_BIN to a locally built mihomo binary (pinne
 
 WORK="$(mktemp -d /tmp/opencode/subpolicy-auto.XXXXXX)"
 PIDS=""
-trap 'kill $PIDS 2>/dev/null; sleep 0.3; kill -9 $PIDS 2>/dev/null; rm -rf "$WORK"' EXIT
+# propagate the suite's own verdict as the exit code: errexit applies inside
+# the EXIT trap (a failing kill would abort the trap with its own status), so
+# disable it for the cleanup and re-exit with the captured real verdict
+trap 'rc=$?; set +e; kill $PIDS 2>/dev/null; sleep 0.3; kill -9 $PIDS 2>/dev/null; rm -rf "$WORK"; exit $rc' EXIT
 ETCDIR="$WORK/work/etc/mihomo"
 WWW="$WORK/www"
 mkdir -p "$ETCDIR" "$WWW/sub1" "$WWW/sub2" "$WWW/norules"
