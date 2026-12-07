@@ -116,10 +116,40 @@ COPY mihomo-fs build/
 # helper контейнера: политики маршрутизации из подписок (#11).
 # Отдельный Go-модуль (переиспользует yaml v3.0.5 из кэша сборки mihomo),
 # только читает кэш подписок и валидирует конфиг через mihomo -t.
+# RUN-слои не наследуют окружение из сборки mihomo выше: без экспорта
+# GOARCH/GOOS/GOARM helper собирался на BUILDPLATFORM (amd64) и в arm/arm64
+# финальные образы попадал amd64-бинарник (exec-format error на этапе
+# загрузки) — подписочные политики молча не применялись.
 COPY mihomo-subpolicy/ /src/subpolicy/
 RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
-    go build -C /src/subpolicy -trimpath -ldflags "-w -s -buildid=" -o /tmp/build/usr/bin/subpolicy . && \
-    ( /tmp/build/usr/bin/subpolicy >/dev/null 2>&1; test $? -eq 2 )
+    set -eux; \
+    if [ "$TARGETARCH" = "arm" ]; then \
+        export GOARCH=arm; \
+        if [ "$TARGETVARIANT" = "v5" ]; then export GOARM=5; \
+        elif [ "$TARGETVARIANT" = "v7" ]; then export GOARM=7; fi; \
+    else \
+        export GOARCH=$TARGETARCH; \
+    fi; \
+    export GOOS=$TARGETOS; \
+    echo "subpolicy cross-build: GOARCH=${GOARCH} GOOS=${GOOS} GOARM=${GOARM-}"; \
+    go build -C /src/subpolicy -trimpath -ldflags "-w -s -buildid=" -o /tmp/build/usr/bin/subpolicy .; \
+    # sanity: ELF e_machine обязан соответствовать ЦЕЛЕВОЙ платформе
+    # (62=x86-64, 183=aarch64, 40=arm). Прежняя проверка "$BIN; test $? -eq 2"
+    # валидировала только build-native архитектуру и не ловила amd64-бинарник
+    # в arm/arm64-образе.
+    case "$TARGETARCH" in \
+        amd64) ELF_MACHINE=62 ;; \
+        arm64) ELF_MACHINE=183 ;; \
+        arm)   ELF_MACHINE=40 ;; \
+        *) echo "unsupported TARGETARCH=$TARGETARCH"; exit 1 ;; \
+    esac; \
+    for BIN in /tmp/build/usr/bin/mihomo /tmp/build/usr/bin/subpolicy; do \
+        mach=$(( $(od -An -tu1 -j19 -N1 "$BIN") * 256 + $(od -An -tu1 -j18 -N1 "$BIN") )); \
+        echo "ELF e_machine $BIN -> $mach (want $ELF_MACHINE for $TARGETARCH)"; \
+        [ "$mach" -eq "$ELF_MACHINE" ] || { \
+            echo "ARCH MISMATCH: $BIN is not built for $TARGETARCH"; exit 1; \
+        }; \
+    done
 
 RUN set -eux; \
     case "$TARGETARCH-$TARGETVARIANT" in \
