@@ -34,6 +34,15 @@ mkdir -p "$ETCDIR" "$WWW/sub1" "$WWW/sub2" "$WWW/norules"
 PORT_HTTP=$((20000 + RANDOM % 20000))
 PORT_MIXED=$((20000 + RANDOM % 20000))
 PORT_API=$((20000 + RANDOM % 20000))
+require_ports_free() {
+  for port in "$@"; do
+    if ss -ltn 2>/dev/null | grep -q ":$port "; then
+      echo "FAIL: port $port already in use (stale process from an earlier run?)"
+      exit 1
+    fi
+  done
+}
+require_ports_free "$PORT_HTTP" "$PORT_MIXED" "$PORT_API"
 export CONFIG="default_config.yaml"
 export WORKDIR="$ETCDIR"
 URL1="http://127.0.0.1:$PORT_HTTP/sub1/sub1.yaml"
@@ -56,22 +65,46 @@ export DNS_PROXY_SERVER_NAMESERVER=$'\n    - "system"'
 export DNS_FAKE_IP_RANGE=198.18.0.0/15 DNS_FAKE_IP_TTL=1 DNS_FAKE_IP_FILTER_MODE=blacklist
 export DNS_FAKE_IP_FILTER="" LOADBALANCE_STRATEGY=consistent-hashing
 export PROVIDER_INTERVAL=2
-export HEALTH_CHECK_ENABLE=false HEALTH_CHECK_URL="https://www.gstatic.com/generate_204" \
-       HEALTH_CHECK_INTERVAL=2 HEALTH_CHECK_TIMEOUT=5000 HEALTH_CHECK_LAZY=true \
+# pools are intentionally dead in this suite (refused health checks): the
+# automatic ROUTING controller then never finds live candidates and must not
+# switch anything while the policy-level scenarios below run
+export HEALTH_CHECK_ENABLE=true HEALTH_CHECK_URL="http://127.0.0.1:9/generate_204" \
+       HEALTH_CHECK_INTERVAL=1 HEALTH_CHECK_TIMEOUT=5000 HEALTH_CHECK_LAZY=false \
        HEALTH_CHECK_EXPECTED_STATUS=204
 
 PROVIDERS_BLOCK="  SUB1:
     type: http
     url: \"$URL1\"
     interval: $PROVIDER_INTERVAL
+    health-check:
+      enable: true
+      url: $HEALTH_CHECK_URL
+      interval: $HEALTH_CHECK_INTERVAL
+      timeout: $HEALTH_CHECK_TIMEOUT
+      lazy: false
+      expected-status: 204
   SUB2:
     type: http
     url: \"$URL2\"
     interval: $PROVIDER_INTERVAL
+    health-check:
+      enable: true
+      url: $HEALTH_CHECK_URL
+      interval: $HEALTH_CHECK_INTERVAL
+      timeout: $HEALTH_CHECK_TIMEOUT
+      lazy: false
+      expected-status: 204
   SUB3:
     type: http
     url: \"$URL3\"
     interval: $PROVIDER_INTERVAL
+    health-check:
+      enable: true
+      url: $HEALTH_CHECK_URL
+      interval: $HEALTH_CHECK_INTERVAL
+      timeout: $HEALTH_CHECK_TIMEOUT
+      lazy: false
+      expected-status: 204
 "
 PROVIDERS_LIST="      - SUB1
       - SUB2
@@ -287,5 +320,12 @@ echo "$NOW" | grep -q "options=ROUTING SUB1,ROUTING LOCAL" || {
 echo "$NOW" | grep -q "now=ROUTING SUB1" || {
   echo "FAIL: selection must fall back to SUB1 after SUB2 lost its rules"; exit 1; }
 echo "ok: rules removed -> option dropped, selection fell back deterministically"
+
+# the automatic ROUTING controller must not have applied any selection here:
+# every pool is deliberately dead (no live candidates -> no switching)
+SELECT_APPLIES="$(grep -c 'selector: applied ROUTING' "$WORK/watch.log" 2>/dev/null || true)"
+[[ "$SELECT_APPLIES" == "0" ]] || {
+  echo "FAIL: auto controller switched despite dead pools ($SELECT_APPLIES applies)"; exit 1; }
+echo "ok: auto controller stayed idle with no live candidates"
 
 echo "PASS test/e2e-behavior.sh"
