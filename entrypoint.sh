@@ -813,6 +813,19 @@ export HWID
 # ENV): подписка, в которой есть rules, получает собственный набор правил, а выбор
 # активной политики выполняется на этапе рантайма группой ROUTING в веб-панели.
 # Импорт правил opt-in: включён только при IMPORT_RULES=1, иначе поведение мастера (без helper).
+# $SUBPOLICY_BLOCK несёт секцию rules ЦЕЛИКОМ: пустое значение равнозначно
+# конфигу без правил, поэтому ни одна ветка не имеет права оставить его пустым —
+# единственный fallback-блок общий для всех деградаций.
+subpolicy_default_rules() {
+  cat <<'SUBPOLICY_DEFAULT_RULES'
+rules:
+  - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
+  - IN-NAME,tun-in,SELECTOR
+  - IN-NAME,mixed-in,SELECTOR
+  - MATCH,GLOBAL
+SUBPOLICY_DEFAULT_RULES
+}
+
 SUBPOLICY_BLOCK=""
 SUBPOLICY_GROUPS=""
 if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
@@ -836,19 +849,18 @@ if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin
     # всё в DIRECT — стартуем громко с ошибкой вместо тишины.
     log "subpolicy: no rules block could be generated (build failed, no fallback file); refusing a rules-free config"
     exit 1
+  else
+    # helper вышел с кодом 0, но блок-файла нет (или он пуст): верим
+    # прочитанному файлу, а не честности helper — тот же дефолтный блок,
+    # тот же громкий лог, без exit, чтобы правила при загрузке сохранились.
+    log "subpolicy: helper succeeded but wrote no/empty rules block; using the plain template rules block"
+    SUBPOLICY_BLOCK=$(subpolicy_default_rules)
   fi
 elif [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
   # плейсхолдер несёт секцию rules целиком — пустое значение оставило бы конфиг без правил;
   # сюда же попадает IMPORT_RULES=1 при неисполнимом helper: громкое предупреждение, тот же блок
   [ "${IMPORT_RULES:-0}" = "1" ] && log "subpolicy: IMPORT_RULES=1 but /usr/bin/subpolicy is missing or not executable; using the plain template rules block"
-  SUBPOLICY_BLOCK=$(cat <<'SUBPOLICY_DEFAULT_RULES'
-rules:
-  - AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443
-  - IN-NAME,tun-in,SELECTOR
-  - IN-NAME,mixed-in,SELECTOR
-  - MATCH,GLOBAL
-SUBPOLICY_DEFAULT_RULES
-)
+  SUBPOLICY_BLOCK=$(subpolicy_default_rules)
 fi
 
 export SUBPOLICY_BLOCK

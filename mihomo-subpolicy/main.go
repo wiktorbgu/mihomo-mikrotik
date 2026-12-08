@@ -257,6 +257,7 @@ type regenerator struct {
 	poolLastAlive    map[string]int
 	warnedFile       map[string]bool
 	lastValidateNote string             // last "validation rejected" note logged (dedupe)
+	lastEmptyFrag    string             // last empty-fragment refusal note logged (dedupe)
 	regenStats       map[string]fileKey // stat identity of regen inputs at the last full cycle
 	regenSettled     bool               // last full regen cycle left nothing to do
 }
@@ -308,6 +309,17 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 
 	caches := readCaches(r.opts.workdir, providers)
 	frag := buildFragment(env, providers, caches, r.opts.outDir)
+	return r.applyFragment(tplBytes, current, snap, frag)
+}
+
+// applyFragment takes a freshly built fragment through the apply path: log its
+// notes, generate, and (when changed) validate, activate and reload the
+// config. current is the content of the active config file as read this
+// cycle. It must never be called with a fragment whose block is empty: the
+// rules block carries the whole rules section, so an anomalously empty one
+// would reload a rules-free config.
+func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[string]fileKey, frag fragment) error {
+	cfgPath := r.opts.configPath()
 
 	if frag.digest() != r.lastFragment {
 		r.lastFragment = frag.digest()
@@ -315,6 +327,17 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 			logf("%s", n)
 		}
 	}
+
+	// the produced rules block must never be empty: applying it would reload
+	// a rules-free config (every connection silently DIRECT). Refuse the
+	// cycle — the previous config stays active on disk and in the API — and
+	// do not settle, so the next cycle rebuilds and a later healthy fragment
+	// resumes normal operation.
+	if strings.TrimSpace(frag.block) == "" {
+		r.logEmptyFragmentRejection()
+		return nil
+	}
+	r.lastEmptyFrag = ""
 
 	generated, err := r.generate(tplBytes, frag)
 	if err != nil {
@@ -434,6 +457,19 @@ func (r *regenerator) logValidationRejection(note string) {
 	}
 	logf("%s", note)
 	r.lastValidateNote = note
+}
+
+// logEmptyFragmentRejection deduplicates the per-cycle "empty fragment
+// refused" note the way logValidationRejection does: a persistently
+// anomalous produced fragment must not spam the log every cycle. A healthy
+// fragment resets the memory in applyFragment.
+func (r *regenerator) logEmptyFragmentRejection() {
+	note := "regen produced an empty rules block; not applying it (the previous config stays active)"
+	if note == r.lastEmptyFrag {
+		return
+	}
+	logf("%s", note)
+	r.lastEmptyFrag = note
 }
 
 // --------------------------------------------------------------------------

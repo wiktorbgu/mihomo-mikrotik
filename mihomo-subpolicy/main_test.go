@@ -429,6 +429,124 @@ func assertDefaultFragment(t *testing.T, out string) {
 }
 
 // --------------------------------------------------------------------------
+// A-guard: an anomalously empty produced fragment must never be applied
+// --------------------------------------------------------------------------
+
+// The rules block carries the whole rules section, so a fragment with an
+// empty block (the one boot corner the entrypoint guard covers, and any
+// future producer regression) must be refused instead of reloaded: the note
+// is logged and deduplicated across cycles, the active config file and no
+// candidate are touched, the regen gate stays unsettled — and a later
+// healthy fragment resumes the normal apply path and resets the dedupe
+// memory, so a returning anomaly is logged again.
+func TestRegenRefusesEmptyFragment(t *testing.T) {
+	r, wdir, tplBytes := newGateRegenerator(t)
+	cfgPath := r.opts.configPath()
+	tmpPath := cfgPath + ".subpolicy-tmp"
+	current := fileBytes(t, cfgPath)
+	logFile := captureLogf(t)
+	countRejections := func() int {
+		return strings.Count(fileBytes(t, logFile), "empty rules block")
+	}
+	snap := r.regenSnapshot(nil)
+
+	// cycle 1: empty produced fragment -> refused, nothing applied
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+		t.Fatalf("refusal must not error: %v", err)
+	}
+	if got := countRejections(); got != 1 {
+		t.Fatalf("first refusal must be logged once, got %d\n%s", got, fileBytes(t, logFile))
+	}
+	if got := fileBytes(t, cfgPath); got != current {
+		t.Fatalf("refused cycle must keep the active config file intact\n--- want ---\n%s\n--- got ---\n%s", current, got)
+	}
+	if _, err := os.Stat(tmpPath); err == nil {
+		t.Fatal("refused cycle must not write a candidate tmp file")
+	}
+	if r.regenSettled {
+		t.Fatal("refused cycle must not settle the regen gate")
+	}
+
+	// cycle 2: a whitespace-only fragment is the same anomaly -> deduplicated
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{block: " \n"}); err != nil {
+		t.Fatalf("refusal must not error: %v", err)
+	}
+	if got := countRejections(); got != 1 {
+		t.Fatalf("identical refusal must not be re-logged, got %d\n%s", got, fileBytes(t, logFile))
+	}
+
+	// cycle 3: a healthy fragment (real pipeline) resumes normal operation
+	providers, env, err := shapeAState(tplBytes)
+	if err != nil {
+		t.Fatalf("shape A: %v", err)
+	}
+	healthy := buildFragment(env, providers, readCaches(wdir, providers), r.opts.outDir)
+	if strings.TrimSpace(healthy.block) == "" {
+		t.Fatalf("fixture must produce a healthy block: %q", healthy.block)
+	}
+	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy); err != nil {
+		t.Fatalf("healthy apply: %v", err)
+	}
+	if got := countRejections(); got != 1 {
+		t.Fatalf("healthy fragment must not log a rejection, got %d\n%s", got, fileBytes(t, logFile))
+	}
+	cand := fileBytes(t, tmpPath)
+	if !strings.Contains(cand, "MATCH,GLOBAL") {
+		t.Fatalf("healthy apply must write the template-rules candidate:\n%s", cand)
+	}
+	if !r.regenSettled {
+		t.Fatal("healthy apply must settle the regen gate")
+	}
+
+	// cycle 4: the anomaly returns after a healthy fragment -> logged again
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+		t.Fatalf("refusal must not error: %v", err)
+	}
+	if got := countRejections(); got != 2 {
+		t.Fatalf("returning refusal must be logged again, got %d\n%s", got, fileBytes(t, logFile))
+	}
+}
+
+// After a refusal in a settled state, a real input change must run a full
+// regen cycle and resume normal operation (the refusal must not wedge the
+// change gate closed on stale stats).
+func TestRegenAfterRefusalResumesOnInputChange(t *testing.T) {
+	r, dir, tplBytes := newGateRegenerator(t)
+	tmpPath := r.opts.configPath() + ".subpolicy-tmp"
+	current := fileBytes(t, r.opts.configPath())
+	snap := r.regenSnapshot(nil)
+
+	// healthy settle, then an anomalous cycle that must refuse
+	providers, env, err := shapeAState(tplBytes)
+	if err != nil {
+		t.Fatalf("shape A: %v", err)
+	}
+	healthy := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
+	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy); err != nil {
+		t.Fatalf("healthy apply: %v", err)
+	}
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+		t.Fatalf("refusal must not error: %v", err)
+	}
+
+	// a later healthy output (fresh cache) resumes the normal regen path
+	cache := sub1CachePath(dir)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte("rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.regenCycle(tplBytes); err != nil {
+		t.Fatalf("next real cycle: %v", err)
+	}
+	cand := fileBytes(t, tmpPath)
+	if !strings.Contains(cand, "MATCH,ROUTING") {
+		t.Fatalf("the resumed cycle must apply the dispatcher config:\n%s", cand)
+	}
+}
+
+// --------------------------------------------------------------------------
 // L2: every controller request carries a deadline
 // --------------------------------------------------------------------------
 

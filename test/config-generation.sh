@@ -6,7 +6,13 @@
 #   2. two subscriptions with different policies -> dispatcher config with
 #      every imported target resolvable (structural checks via python);
 #   3. rule-provider namespacing, server-target pool, deterministic regen;
-#   4. mihomo -t accepts the generated configs (when a mihomo binary exists).
+#   4. mihomo -t accepts the generated configs (when a mihomo binary exists);
+#   5. the IMPORT_RULES gate checks run the REAL entrypoint chain code: the
+#      gate-off/masked-helper defaults, the loud skip when the user's own
+#      config file governs, and a single warning per boot for each reason;
+#   6. enabled-gate boot guard (Docker): helper exit 0 with a missing/emptied
+#      block file must fall through to the same loud default-block path, and
+#      the unreachable-fallback (M1) boot still exits 1.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -336,20 +342,41 @@ SUBPOLICY_SECTION="$(sed -n "/^### SUBPOLICY:/,/^export SUBPOLICY_GROUPS\$/p" "$
 [[ -n "$SUBPOLICY_SECTION" ]] || { echo "FAIL: SUBPOLICY gate section not found in entrypoint.sh"; exit 1; }
 [[ ! -x /usr/bin/subpolicy ]] || { echo "FAIL: /usr/bin/subpolicy must not exist on the test host (helper-masked case assumes absence)"; exit 1; }
 
-run_entrypoint_gate() { # (IMPORT_RULES) -> emitted $SUBPOLICY_BLOCK, real chain
+GATE_LOG="$WORK/gate.log"
+run_entrypoint_gate_env() { # (import_rules [template] [envsubst]) -> emitted
+                            # $SUBPOLICY_BLOCK; the real chain, its gate log
+                            # appended to $GATE_LOG for one-shot assertions
+  local import_rules="$1" tpl="${2:-}" envsubst_mode="${3:-}"
+  [ -n "$tpl" ] || tpl="$TEMPLATE"
+  : > "$GATE_LOG"
   (
     set +e   # the entrypoint runs without errexit; its `cond && cmd` lines rely on that
-    export CONFIG="default_config.yaml" WORKDIR="$WORKDIR" TEMPLATE_FILE="$TEMPLATE" IMPORT_RULES="$1"
-    log() { :; }
+    export CONFIG="default_config.yaml" WORKDIR="$WORKDIR" IMPORT_RULES="$import_rules" TEMPLATE_FILE="$tpl"
+    [ -n "$envsubst_mode" ] && export ENVSUBST="$envsubst_mode"
+    log() { printf '%s\n' "$*" >> "$GATE_LOG"; }
     eval "$SUBPOLICY_SECTION"
     printf '%s' "$SUBPOLICY_BLOCK"
   )
 }
 
+run_entrypoint_gate() { # (IMPORT_RULES) -> emitted $SUBPOLICY_BLOCK, real chain
+  run_entrypoint_gate_env "$1" "" ""
+}
+
 GATE_OFF_BLOCK="$(run_entrypoint_gate "")"
-GATE_HELPER_MASKED_BLOCK="$(run_entrypoint_gate 1)"
 expect_eq "real gate chain (unset) emits the template rules block" "$GATE_OFF_BLOCK" "$DISABLED_BLOCK"
+gate_count() { local pat="$1" rc; rc=$(grep -c "$pat" "$GATE_LOG" || true); printf '%s' "$rc"; }
+# master behavior stays silent: the disabled gate logs no subpolicy lines at
+# all (the loud-skip guard of the same chain must not fire on IMPORT_RULES off)
+[[ $(gate_count "subpolicy") == "0" ]] || {
+  echo "FAIL: gate-off (master behavior) must log no subpolicy lines: $(cat "$GATE_LOG")"; exit 1; }
+
+GATE_HELPER_MASKED_BLOCK="$(run_entrypoint_gate 1)"
 expect_eq "real gate chain (IMPORT_RULES=1, helper masked) falls through to the same block" "$GATE_HELPER_MASKED_BLOCK" "$DISABLED_BLOCK"
+[[ $(gate_count "missing or not executable") == "1" ]] || {
+  echo "FAIL: helper-masked boot must warn exactly once per boot, got $(gate_count 'missing or not executable')"; exit 1; }
+[[ $(gate_count "subpolicy") == "1" ]] || {
+  echo "FAIL: helper-masked boot must log only the single helper warning: $(cat "$GATE_LOG")"; exit 1; }
 
 PROVIDERS_OF "$URL1" "$URL2"
 cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
@@ -393,6 +420,148 @@ fi
 [[ ! -s "$DEGRADED/groups" ]] || { echo "FAIL: degraded fallback has no policy groups"; exit 1; }
 expect_eq "degraded fallback equals the Shape A default block" \
   "$(cat "$DEGRADED/block")" "$(cat "$WORK/shapeA/block")"
+
+# ---------------------------------------------------------------------------
+# 5b. enabled-gate boot guard, in-container (Docker). A controlled
+#     /usr/bin/subpolicy wrapper runs the REAL helper, then masks its block
+#     file (missing / emptied) exactly like the brief's "mask block file
+#     after helper run": helper exit 0 with an anomalous block must fall
+#     through to the same loud default-block path (rules present, no
+#     ROUTING, no exit). The real unreachable-fallback boot (M1) still exits
+#     1. Kernel/CAP-gated boot tools are stubbed no-ops; the gate path,
+#     entrypoint logic and envsubst stay real. Without a working Docker the
+#     section is skipped loudly (CI covers it).
+# ---------------------------------------------------------------------------
+PROBE_IMG="${BOOT_GUARD_IMG:-alpine:3.21}"
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  if ! docker image inspect "$PROBE_IMG" >/dev/null 2>&1 && ! docker pull -q "$PROBE_IMG" >/dev/null 2>&1; then
+    echo "SKIP: cannot obtain $PROBE_IMG; enabled-gate boot-guard probes not run"
+  else
+    # the probe container is musl-based: mount a static (CGO_ENABLED=0, like
+    # the release build) copy of the helper instead of the host-built one
+    (cd "$REPO/mihomo-subpolicy" && CGO_ENABLED=0 go build -C . -o "$WORK/subpolicy-static" .) \
+      || { echo "FAIL: cannot build the static helper for the boot-guard probe"; exit 1; }
+    apply_config_env
+    PROVIDERS_OF "$URL1" "$URL2"
+    # hand the exact boot ENV into the container (Dockerfile defaults + TUN)
+    declare -px EXTERNAL_CONTROLLER_ADDRESS UI_PORT EXTERNAL_UI_URL UI_SECRET UNIFIED_DELAY LOG_LEVEL IPV6 \
+      FIND_PROCESS_MODE TCP_CONCURRENT KEEP_ALIVE_IDLE KEEP_ALIVE_INTERVAL STORE_SELECTED HEALTH_CHECK_ENABLE \
+      HEALTH_CHECK_URL HEALTH_CHECK_INTERVAL HEALTH_CHECK_TIMEOUT HEALTH_CHECK_LAZY HEALTH_CHECK_EXPECTED_STATUS \
+      TOLERANCE MIXED_PORT TUN_STACK TUN_INET4_ADDRESS TUN_INET6_ADDRESS TUN_AUTO_REDIRECT TUN_AUTO_DETECT_INTERFACE \
+      TUN_AUTO_ROUTE TUN_DISABLE_ICMP_FORWARDING EXTERNAL_UI_PATH TUN_IN_AUTOCONFIG DNS_ENABLE DNS_CACHE_ALGORITHM \
+      DNS_PREFER_H3 DNS_USE_SYSTEM_HOSTS DNS_RESPECT_RULES DNS_LISTEN DNS_BOOTSTRAP DNS DNS_DEFAULT_NAMESERVER \
+      DNS_NAMESERVER DNS_PROXY_SERVER_NAMESERVER DNS_FAKE_IP_RANGE DNS_FAKE_IP_TTL DNS_FAKE_IP_FILTER \
+      DNS_FAKE_IP_FILTER_MODE LOADBALANCE_STRATEGY DNS_FAKE_IP_FILTER_MODE PROVIDERS_BLOCK PROVIDERS_LIST > "$WORK/boot.env"
+    printf 'export TUN=1\n' >> "$WORK/boot.env"
+
+    cat > "$WORK/boot-guard-probe.sh" <<'PROBE'
+# the entrypoint needs bash ([[ ]] and process substitution) and a real
+# envsubst; busybox ash can run neither, so re-exec this probe under bash once
+command -v bash >/dev/null 2>&1 || {
+  apk add --no-cache bash gettext-envsubst >/dev/null 2>&1
+  exec bash "$0"
+}
+# stub kernel/CAP-gated boot tools: the probe verifies the config-generation
+# path, not routing setup; everything on that path stays real
+for tool in ip lsmod apk nft; do
+  printf '%s\n' '#!/bin/sh' 'exit 0' > "/usr/local/bin/$tool"
+  chmod +x "/usr/local/bin/$tool"
+done
+mkdir -p /etc/mihomo_preset
+cp -r /repo/mihomo-fs/etc/mihomo_preset/template /etc/mihomo_preset/
+printf '%s\n' '#!/bin/sh' 'echo "stub-mihomo version"' > /usr/bin/mihomo
+chmod +x /usr/bin/mihomo
+
+# masking wrapper at the gate path: run the REAL helper, then mask the block
+# file per $SUBPOLICY_MASK_MODE after a successful run; watch cycles must no-op
+cat > /usr/bin/subpolicy <<'WRAP'
+#!/bin/bash
+if [ "$1" = "watch" ]; then exit 0; fi
+subpolicy_real_rc=0
+case "${SUBPOLICY_MASK_MODE:-}" in
+  missing|empty)
+    /subpolicy-real "$@" || subpolicy_real_rc=$?
+    case "${SUBPOLICY_MASK_MODE}" in
+      missing) rm -f "${WORKDIR:?}/.subpolicy/block" ;;
+      empty)   : > "${WORKDIR:?}/.subpolicy/block" ;;
+    esac
+    exit "$subpolicy_real_rc"
+    ;;
+  failnoblock)
+    # drop the final `-out DIR` pair and point into the read-only mount so the
+    # real helper cannot write any fragment at all (M1: build failed, no
+    # fallback file); arg shape is fixed by the entrypoint call
+    args=()
+    skip=0
+    for a in "$@"; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      if [ "$a" = "-out" ]; then skip=1; continue; fi
+      args+=("$a")
+    done
+    /subpolicy-real "${args[@]}" -out /repo/subpolicy-blocked
+    exit $?
+    ;;
+  *) exec /subpolicy-real "$@" ;;
+esac
+WRAP
+chmod +x /usr/bin/subpolicy
+. /container-env
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+boot_default() { # (mask_mode) resets /work and boots the default config
+  export SUBPOLICY_MASK_MODE="$1"
+  rm -rf /work && mkdir -p /work/etc/mihomo
+  export WORKDIR=/work/etc/mihomo CONFIG=default_config.yaml IMPORT_RULES=1
+  bash /repo/entrypoint.sh > /boot.log 2>&1 || return $?
+  return 0
+}
+
+# helper exit 0 + missing block file -> same loud default-block path
+rc=0; boot_default missing || rc=$?
+[ "$rc" = "0" ] || fail "missing-block boot guard must not exit (rc=$rc)"
+[ "$(grep -c 'wrote no/empty rules block' /boot.log)" = "1" ] \
+  || fail "missing block: guard warning must be logged exactly once"
+[ "$(grep -c 'refusing a rules-free config' /boot.log)" = "0" ] \
+  || fail "missing block: the M1 exit-1 path must not fire for helper success"
+CONFIG_OUT=/work/etc/mihomo/default_config.yaml
+[ -f "$CONFIG_OUT" ] || fail "missing block: boot must still generate the config"
+grep -q 'AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443' "$CONFIG_OUT" \
+  || fail "missing block: generated config must keep the template rules"
+grep -q 'MATCH,GLOBAL' "$CONFIG_OUT" || fail "missing block: template rules lost"
+# no dispatcher or ROUTING group in the ACTIVE configuration (comments excluded)
+! grep -v '^[[:space:]]*#' "$CONFIG_OUT" | grep -q 'ROUTING' \
+  || fail "missing block: no active ROUTING configuration may appear"
+echo "ok: boot guard (helper exit 0, missing block) -> default rules block, loud warning"
+
+# helper exit 0 + emptied block file -> same outcome
+rc=0; boot_default empty || rc=$?
+[ "$rc" = "0" ] || fail "emptied-block boot guard must not exit (rc=$rc)"
+[ "$(grep -c 'wrote no/empty rules block' /boot.log)" = "1" ] \
+  || fail "empty block: guard warning must be logged exactly once"
+grep -q 'AND,((NETWORK,udp),(DST-PORT,443)),QUIC UDP 443' "$CONFIG_OUT" \
+  || fail "empty block: generated config must keep the template rules"
+grep -q 'MATCH,GLOBAL' "$CONFIG_OUT" || fail "empty block: template rules lost"
+! grep -v '^[[:space:]]*#' "$CONFIG_OUT" | grep -q 'ROUTING' \
+  || fail "empty block: no active ROUTING configuration may appear"
+echo "ok: boot guard (helper exit 0, empty block) -> same default rules block"
+
+# M1 preserved: build failure with no writable fragment dir still exits 1
+rc=0; boot_default failnoblock || rc=$?
+[ "$rc" != "0" ] || fail "M1 corner must still exit 1"
+grep -q 'refusing a rules-free config' /boot.log \
+  || fail "M1 corner must keep its loud refusal message"
+[ ! -f "$CONFIG_OUT" ] || fail "M1 corner exits before generating the config"
+echo "ok: M1 (build failed, no fallback file) still refuses loudly with exit 1"
+PROBE
+    docker run --rm \
+      -v "$REPO:/repo:ro" \
+      -v "$WORK/subpolicy-static:/subpolicy-real:ro" \
+      -v "$WORK/boot.env:/container-env:ro" \
+      -v "$WORK/boot-guard-probe.sh:/probe.sh:ro" \
+      "$PROBE_IMG" sh /probe.sh \
+      || { echo "FAIL: in-container boot-guard probe failed"; exit 1; }
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 6. validation with the real Mihomo binary when available
