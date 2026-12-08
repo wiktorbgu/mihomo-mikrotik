@@ -11,6 +11,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -124,21 +125,65 @@ func runBuild(args []string) int {
 		return opts.degradedFallback(fmt.Sprintf("template state: %v", err))
 	}
 	caches := readCaches(opts.workdir, providers)
-	frag := buildFragment(env, providers, caches, opts.outDir)
+	frag, plan := buildFragment(env, providers, caches, opts.outDir)
 	for _, n := range frag.notes {
 		logf("%s", n)
 	}
 
+	if err := opts.validateComposed(tplBytes, frag); err != nil {
+		return opts.degradedFallback(err.Error())
+	}
 	if err := os.MkdirAll(opts.outDir, 0o755); err != nil {
 		return opts.degradedFallback(fmt.Sprintf("cannot create fragment dir %s: %v", opts.outDir, err))
 	}
 	if err := writeFragmentFiles(opts.outDir, frag); err != nil {
 		return opts.degradedFallback(err.Error())
 	}
+	// Retention is committed only after the composed config passed validation
+	// and the fragments were written (the boot activation handoff succeeded).
+	plan.commit()
 	if len(frag.active) > 0 {
 		logf("boot: subscription policies active: %s", strings.Join(frag.active, ","))
 	}
 	return 0
+}
+
+// validateComposed runs the same mihomo -t check as the watch path on the
+// config the entrypoint will actually generate from this template and these
+// fragments. -no-validate is the tests-only opt-out. No retained state is
+// committed before this succeeds.
+func (o *options) validateComposed(tplBytes []byte, frag fragment) error {
+	if o.noValidate {
+		return nil
+	}
+	composed, err := runGenerate(os.Environ(), tplBytes, frag.block, frag.groups)
+	if err != nil {
+		return fmt.Errorf("compose config for validation: %w", err)
+	}
+	if err := os.MkdirAll(o.outDir, 0o755); err != nil {
+		return fmt.Errorf("cannot create fragment dir %s: %w", o.outDir, err)
+	}
+	tmp, err := os.CreateTemp(o.outDir, "build-candidate-*.yaml")
+	if err != nil {
+		return fmt.Errorf("write validation candidate: %w", err)
+	}
+	path := tmp.Name()
+	if _, err := tmp.Write(composed); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("write validation candidate: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(path)
+		return fmt.Errorf("write validation candidate: %w", err)
+	}
+	out, verr := validateConfig(o.testBin, o.workdir, path)
+	_ = os.Remove(path)
+	if verr != nil {
+		return fmt.Errorf("validation rejected the composed config: %v%s", verr, tail(out, 2000))
+	}
+	logf("boot: composed config accepted by mihomo -t")
+	return nil
 }
 
 // writeFragmentFiles writes the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS fragment
@@ -223,22 +268,28 @@ func runWatch(args []string) int {
 		logf("template %s not readable: %v", opts.template, err)
 		return 1
 	}
-	if !markerSet(tplBytes) {
-		logf("template %s misses $SUBPOLICY_BLOCK; policies are not managed", opts.template)
+	if !markerSet(tplBytes) || !bytes.Contains(tplBytes, []byte("$SUBPOLICY_GROUPS")) {
+		logf("template %s misses the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS markers; policies are not managed", opts.template)
 		return 0
 	}
 
 	logf("watching provider caches every %s (config %s)", opts.interval, opts.configPath())
-	if !bytes.Contains(tplBytes, []byte("$SUBPOLICY_GROUPS")) {
-		logf("template %s misses $SUBPOLICY_GROUPS; dispatcher groups cannot be injected", opts.template)
+	r := &regenerator{
+		opts:       opts,
+		warnedFile: map[string]bool{},
+		tplBytes:   tplBytes,
+		tplKey:     statKey(opts.template),
 	}
-	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
-	for {
-		if err := r.cycle(tplBytes); err != nil {
+	for !r.stopped {
+		if err := r.cycle(); err != nil {
 			logf("cycle failed: %v", err)
+		}
+		if r.stopped {
+			return 0
 		}
 		time.Sleep(opts.interval)
 	}
+	return 0
 }
 
 // markerSet reports whether the template carries the policy placeholders.
@@ -249,9 +300,9 @@ func markerSet(tplBytes []byte) bool {
 type regenerator struct {
 	opts             options
 	lastFragment     string // digest last seen (change-detection for notes)
-	pending          string // digest renamed to disk but not yet accepted by the API
 	selectorFails    int    // consecutive failed selector API reads (log dedupe)
 	lastSelectorNote string // last selector note logged (dedupe steady-state lines)
+	lastPoolError    string // last provider-status API error logged (dedupe)
 	selCycleN        int    // selector evaluation counter (grace bookkeeping)
 	poolLastGood     map[string]poolStatus
 	poolLastAlive    map[string]int
@@ -260,13 +311,19 @@ type regenerator struct {
 	lastEmptyFrag    string             // last empty-fragment refusal note logged (dedupe)
 	regenStats       map[string]fileKey // stat identity of regen inputs at the last full cycle
 	regenSettled     bool               // last full regen cycle left nothing to do
+	tplBytes         []byte             // current template content (re-read on stat change)
+	tplKey           fileKey            // stat identity matching tplBytes
+	stopped          bool               // markers vanished from the template: stop managing
 }
 
 // cycle regenerates, validates and (when changed) activates the config once,
 // then runs the ROUTING selection controller against the (possibly updated)
 // active config. Regen and selection failures are reported independently.
-func (r *regenerator) cycle(tplBytes []byte) error {
-	regenErr := r.regenCycle(tplBytes)
+func (r *regenerator) cycle() error {
+	regenErr := r.regenCycle()
+	if r.stopped {
+		return regenErr // the template no longer opts into subpolicy management
+	}
 	selErr := r.selectionCycle()
 	switch {
 	case regenErr != nil && selErr != nil:
@@ -278,9 +335,40 @@ func (r *regenerator) cycle(tplBytes []byte) error {
 	}
 }
 
+// loadTemplate returns the template bytes matching the current stat identity.
+// A changed template is re-read before any fragment is built, so a content
+// change is picked up on the next full cycle instead of staying stale. If the
+// fresh template no longer carries the markers, management stops: the same
+// "policies are not managed" state as a template that never opted in.
+func (r *regenerator) loadTemplate() ([]byte, bool, error) {
+	key := statKey(r.opts.template)
+	if r.tplBytes != nil && r.tplKey == key {
+		return r.tplBytes, true, nil
+	}
+	buf, err := os.ReadFile(r.opts.template)
+	if err != nil {
+		return nil, false, fmt.Errorf("template %s not readable: %w", r.opts.template, err)
+	}
+	r.tplBytes = buf
+	r.tplKey = key
+	if !markerSet(buf) || !bytes.Contains(buf, []byte("$SUBPOLICY_GROUPS")) {
+		logf("template %s no longer carries the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS markers; policies are not managed", r.opts.template)
+		r.stopped = true
+		return nil, false, nil
+	}
+	return buf, true, nil
+}
+
 // regenCycle is the rule/policy sync path (fragment generation, validation,
 // activation via PUT /configs).
-func (r *regenerator) regenCycle(tplBytes []byte) error {
+func (r *regenerator) regenCycle() error {
+	tplBytes, active, err := r.loadTemplate()
+	if err != nil {
+		return err
+	}
+	if !active {
+		return nil
+	}
 	cfgPath := r.opts.configPath()
 	current, err := os.ReadFile(cfgPath)
 	if err != nil {
@@ -300,16 +388,15 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 
 	// cheap change gate before the expensive work (cache re-read, remarshal,
 	// full regen compare): identical stats over every input plus a previous
-	// cycle that left nothing to do means the regen would be a no-op again —
-	// except a pending reload retry, which needs the retry path below.
+	// cycle that left nothing to do means the regen would be a no-op again.
 	snap := r.regenSnapshot(providers)
-	if r.regenSettled && r.pending == "" && statKeysEqual(r.regenStats, snap) {
+	if r.regenSettled && statKeysEqual(r.regenStats, snap) {
 		return nil
 	}
 
 	caches := readCaches(r.opts.workdir, providers)
-	frag := buildFragment(env, providers, caches, r.opts.outDir)
-	return r.applyFragment(tplBytes, current, snap, frag)
+	frag, plan := buildFragment(env, providers, caches, r.opts.outDir)
+	return r.applyFragment(tplBytes, current, snap, frag, plan)
 }
 
 // applyFragment takes a freshly built fragment through the apply path: log its
@@ -318,7 +405,13 @@ func (r *regenerator) regenCycle(tplBytes []byte) error {
 // cycle. It must never be called with a fragment whose block is empty: the
 // rules block carries the whole rules section, so an anomalously empty one
 // would reload a rules-free config.
-func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[string]fileKey, frag fragment) error {
+//
+// Activation is transactional: the candidate is validated at the staged path,
+// Mihomo is asked to load that staged path, and only after the API accepted
+// it is the staged file renamed over the active config. A failed PUT leaves
+// the active file byte-identical, so disk and runtime never diverge. The
+// retention plan is committed only after this succeeded.
+func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[string]fileKey, frag fragment, plan retentionPlan) error {
 	cfgPath := r.opts.configPath()
 
 	if frag.digest() != r.lastFragment {
@@ -348,18 +441,9 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 
 	if bytes.Equal(generated, current) {
 		_ = os.Remove(tmpPath)
-		if frag.digest() == r.pending {
-			// activation previously failed after the file was replaced;
-			// retry the reload without touching the file again
-			if r.opts.noApply {
-				return nil
-			}
-			if err := r.reload(cfgPath); err != nil {
-				return fmt.Errorf("reload retry: %w", err)
-			}
-			logf("config reloaded (retry): %s", strings.Join(frag.active, ","))
-		}
-		// otherwise the running config already matches the file bytes
+		// The active file already carries exactly these bytes; its activation
+		// happened successfully before, so it is safe to renew retention.
+		plan.commit()
 		return r.settleRegen(snap)
 	}
 
@@ -372,7 +456,7 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 		if err != nil {
 			_ = os.Remove(tmpPath)
 			r.logValidationRejection(fmt.Sprintf("validation rejected the new config: %v%s", err, tail(out, 2000)))
-			return r.settleRegen(snap) // keep the last working policy active and on disk
+			return r.settleRegen(snap) // keep the last working policy active; retention untouched
 		}
 		r.lastValidateNote = "" // a healthy validation resets the rejection note
 	}
@@ -380,15 +464,23 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 		return r.settleRegen(snap)
 	}
 
-	if err := os.Rename(tmpPath, cfgPath); err != nil {
-		return fmt.Errorf("activate config file: %w", err)
+	// Ask Mihomo to load the staged file first; the active config file stays
+	// untouched until the reload is known to have succeeded.
+	if err := r.reload(tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("reload staged config (active config untouched, Mihomo still runs the previous config): %w", err)
 	}
-	if err := r.reload(cfgPath); err != nil {
-		r.pending = frag.digest() // PUT failed; retry on the next cycle
-		return fmt.Errorf("reload (config file updated, Mihomo still runs the previous config): %w", err)
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		// The runtime already runs the candidate while the canonical file is
+		// still the previous one. Roll the runtime back so disk and runtime
+		// stay consistent; the next cycle retries the whole activation.
+		if rerr := r.reload(cfgPath); rerr != nil {
+			return fmt.Errorf("activate config file: %w; rollback reload also failed: %v", err, rerr)
+		}
+		return fmt.Errorf("activate config file: %w (runtime rolled back to the previous config)", err)
 	}
 	logf("config reloaded: %s", reloadSummary(frag))
-	r.pending = ""
+	plan.commit()
 	return r.settleRegen(snap)
 }
 
@@ -521,7 +613,11 @@ func (r *regenerator) selectionCycle() error {
 		providers = append(providers, p)
 		status, perr := r.providerPool(p)
 		if perr != nil {
-			return fmt.Errorf("pool %s: %w", p, perr)
+			// API unavailable is not the same as a dead pool: no selection
+			// decision may be derived from a failed read. Keep the current
+			// selection and retry next cycle; dedupe the steady-state log.
+			r.logPoolReadFailure(fmt.Sprintf("selector: %v; keeping the current selection", perr))
+			return nil
 		}
 		pools[p] = effectivePoolStatus(status, r.poolLastGood[p], r.selCycleN-r.poolLastAlive[p], aliveGraceCycles)
 		if status.Alive > 0 {
@@ -529,6 +625,7 @@ func (r *regenerator) selectionCycle() error {
 			r.poolLastAlive[p] = r.selCycleN
 		}
 	}
+	r.lastPoolError = ""
 	if len(pools) == 0 {
 		return nil // ROUTING LOCAL only: nothing to evaluate
 	}
@@ -595,18 +692,29 @@ func effectivePoolStatus(observed, lastGood poolStatus, age, grace int) poolStat
 	return observed
 }
 
-// providerPool reads one provider's pool status from the local API.
+// providerPool reads one provider's pool status from the local API. A failed
+// read is an error, never a zero-alive pool: "API unavailable" must not make
+// the controller treat live servers as dead.
 func (r *regenerator) providerPool(provider string) (poolStatus, error) {
 	buf, err := r.apiGet("/providers/proxies/" + urlPathEscape(provider))
 	if err != nil {
-		// provider vanished from the API: contributes no live nodes
-		return poolStatus{Provider: provider, Best: -1}, nil
+		return poolStatus{}, fmt.Errorf("provider %s status is unreadable (API unavailable): %w", provider, err)
 	}
 	var info apiProvider
 	if err := jsonUnmarshal(buf, &info); err != nil {
-		return poolStatus{}, err
+		return poolStatus{}, fmt.Errorf("provider %s status payload: %w", provider, err)
 	}
 	return poolFromAPI(info), nil
+}
+
+// logPoolReadFailure deduplicates the "provider status unavailable" note the
+// way the selector notes do, so a temporarily wedged API logs once.
+func (r *regenerator) logPoolReadFailure(note string) {
+	if note == r.lastPoolError {
+		return
+	}
+	logf("%s", note)
+	r.lastPoolError = note
 }
 
 func seenProvider(list []string, p string) bool {
@@ -644,17 +752,44 @@ func (r *regenerator) generate(tplBytes []byte, frag fragment) ([]byte, error) {
 	return runGenerate(os.Environ(), tplBytes, frag.block, frag.groups)
 }
 
+// validationTimeout bounds one `mihomo -t` run. A wedged or pathologically
+// slow test binary must surface as a rejection instead of blocking the boot
+// helper or the watch loop forever.
+const validationTimeout = 60 * time.Second
+
+// validationTimeoutOverride lets tests shrink the deadline.
+var validationTimeoutOverride time.Duration
+
+func effectiveValidationTimeout() time.Duration {
+	if validationTimeoutOverride > 0 {
+		return validationTimeoutOverride
+	}
+	return validationTimeout
+}
+
 // validate runs `mihomo -t` on the candidate config before activation.
 func (r *regenerator) validate(path string) (string, error) {
-	bin, err := exec.LookPath(r.opts.testBin)
+	return validateConfig(r.opts.testBin, r.opts.workdir, path)
+}
+
+// validateConfig runs `mihomo -t -d workdir -f path` under a bounded context;
+// on expiry the process is killed and the error takes the existing rejection
+// path.
+func validateConfig(testBin, workdir, path string) (string, error) {
+	bin, err := exec.LookPath(testBin)
 	if err != nil {
-		return "", fmt.Errorf("mihomo binary %q not found", r.opts.testBin)
+		return "", fmt.Errorf("mihomo binary %q not found", testBin)
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), effectiveValidationTimeout())
+	defer cancel()
 	var out bytes.Buffer
-	cmd := exec.Command(bin, "-t", "-d", r.opts.workdir, "-f", path)
+	cmd := exec.CommandContext(ctx, bin, "-t", "-d", workdir, "-f", path)
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return out.String(), fmt.Errorf("mihomo -t timed out after %s", effectiveValidationTimeout())
+		}
 		return out.String(), err
 	}
 	return out.String(), nil

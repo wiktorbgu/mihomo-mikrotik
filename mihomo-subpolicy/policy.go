@@ -19,8 +19,6 @@ const (
 	localRematchName  = "ROUTING LOCAL"
 	localSubRuleKey   = "LOCAL"
 	rematchNamePrefix = "ROUTING "
-	poolGroupSuffix   = " POOL"
-	altPoolSuffix     = " PROXY"
 )
 
 // builtinTargets are rule-target adapters that always exist in Mihomo's
@@ -223,9 +221,8 @@ type policy struct {
 	resolvedRules        []string
 	canonicalKey         string // sub-rule key this policy feeds (own or dedup owner)
 	groups               []string
-	poolNeeded           bool
-	poolName             string
 	ruleProviders        []rpOut
+	ruleProviderNames    map[string]string // original rule-provider name -> namespaced name
 	visitedGroups        map[string]bool
 	usedRPPaths          map[string]bool
 	hasRuleProviderRules bool
@@ -235,8 +232,9 @@ type policy struct {
 // names share one taken-names set so the generated config never gets
 // duplicate names.
 type extractor struct {
-	env        *envInfo
-	takenNames map[string]bool
+	env          *envInfo
+	takenNames   map[string]bool
+	serverGroups map[string]string // provider\x00server -> deterministic filtered group name
 }
 
 func newExtractor(env *envInfo) *extractor {
@@ -248,7 +246,7 @@ func newExtractor(env *envInfo) *extractor {
 	for name := range env.localNames {
 		taken[name] = true
 	}
-	return &extractor{env: env, takenNames: taken}
+	return &extractor{env: env, takenNames: taken, serverGroups: map[string]string{}}
 }
 
 func (e *extractor) takeName(name string) error {
@@ -259,16 +257,74 @@ func (e *extractor) takeName(name string) error {
 	return nil
 }
 
-// poolName resolves the group that represents one subscription's proxy pool,
-// avoiding collisions with existing names.
-func poolNameFor(env *envInfo, provider string) string {
-	if !env.localNames[provider] {
-		return provider
+// subsetFilter builds the whole-name alternation that preserves one
+// subscription group's exact server subset through its provider.
+// regexp.QuoteMeta keeps every name literal; the order is the authored order
+// of the first occurrence, so the generated filter is deterministic. Names
+// are matched as of the current subscription content: the same lifetime the
+// source group itself has (a later refresh re-renders the filter).
+func subsetFilter(names []string) (string, error) {
+	if len(names) == 0 {
+		return "", fmt.Errorf("empty server subset cannot be expressed as a provider filter")
 	}
-	if !env.localNames[provider+poolGroupSuffix] {
-		return provider + poolGroupSuffix
+	quoted := make([]string, 0, len(names))
+	for _, name := range names {
+		if strings.ContainsRune(name, '`') {
+			// Mihomo splits the filter field on backticks into separate
+			// expressions, so a name containing one cannot be matched as a
+			// literal whole name.
+			return "", fmt.Errorf("server name %q contains a backtick and cannot be expressed as a provider filter", name)
+		}
+		quoted = append(quoted, regexp.QuoteMeta(name))
 	}
-	return provider + altPoolSuffix
+	return "^(?:" + strings.Join(quoted, "|") + ")$", nil
+}
+
+// providerFilterFields are group options that would further narrow the
+// provider-backed subset. They are inert in a subscription group without
+// `use` (provider groups are rejected), so a synthesized exact subset filter
+// takes their place instead of duplicating/overriding it.
+func providerFilterField(field string) bool {
+	switch field {
+	case "filter", "exclude-filter", "exclude-type", "include-type":
+		return true
+	}
+	return false
+}
+
+// serverGroup returns the deterministic filtered provider group for one
+// subscription server, creating it on first use. The group name is namespaced
+// (provider + server) and gets a numeric suffix when that name is already
+// taken, so a local template name can never be silently bound to. One group
+// is shared by every rule and rule-provider in this policy that targets the
+// same server.
+func (e *extractor) serverGroup(p *policy, server string) (string, error) {
+	key := p.provider + "\x00" + server
+	if name, ok := e.serverGroups[key]; ok {
+		return name, nil
+	}
+	base := p.provider + " " + server
+	name := base
+	for i := 2; e.takenNames[name]; i++ {
+		name = fmt.Sprintf("%s %d", base, i)
+	}
+	if err := e.takeName(name); err != nil {
+		return "", err
+	}
+	filter, err := subsetFilter([]string{server})
+	if err != nil {
+		return "", fmt.Errorf("server %q of subscription %s: %w", server, p.provider, err)
+	}
+	entry := []string{
+		"  - name: " + yamlString(name),
+		"    type: select",
+		"    use:",
+		"      - " + p.provider,
+		"    filter: " + yamlString(filter),
+	}
+	p.groups = append(p.groups, strings.Join(entry, "\n"))
+	e.serverGroups[key] = name
+	return name, nil
 }
 
 // mapTarget resolves an imported rule target against the config namespaces.
@@ -281,6 +337,12 @@ func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 		return t, nil
 	}
 	if e.env.localNames[t] {
+		if _, defined := p.sub.groups[t]; defined {
+			// The name exists in both namespaces. Binding to the local group
+			// would silently change the subscription's routing intent, so the
+			// policy is rejected instead.
+			return "", fmt.Errorf("name collision with local template group: target %q is defined both by subscription %s and the local config", t, p.provider)
+		}
 		// local template group (SELECTOR/AUTO/...) or locally defined proxy
 		return t, nil
 	}
@@ -291,17 +353,10 @@ func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 		return p.provider + " " + t, nil
 	}
 	if p.sub.proxyNames[t] {
-		// a rule routes directly at one server of this subscription: the
-		// (statically expressible) stand-in is the whole pool of that
-		// subscription, since the server subset may change on every refresh.
-		if p.poolName == "" {
-			p.poolName = poolNameFor(e.env, p.provider)
-			if err := e.takeName(p.poolName); err != nil {
-				return "", err
-			}
-		}
-		p.poolNeeded = true
-		return p.poolName, nil
+		// a rule routes directly at one server of this subscription: target a
+		// deterministic filtered group holding exactly that server instead of
+		// widening the rule to the whole subscription pool.
+		return e.serverGroup(p, t)
 	}
 	return "", fmt.Errorf("target %q is neither builtin, nor local, nor part of subscription %s", t, p.provider)
 }
@@ -400,13 +455,20 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 	}
 
 	rawProxies, _ := def["proxies"].([]any)
-	kept, needUse := []string{}, false
+	kept := []string{}
+	var servers []string
+	seenServers := map[string]bool{}
 	for _, raw := range rawProxies {
 		item := fmt.Sprintf("%v", raw)
 		switch {
 		case item == "" || item == "<nil>":
 			continue
-		case builtinTargets[item], e.env.localNames[item]:
+		case builtinTargets[item]:
+			kept = append(kept, item)
+		case e.env.localNames[item]:
+			if _, defined := p.sub.groups[item]; defined {
+				return fmt.Errorf("group %q: name collision with local template group: %q is defined both by subscription %s and the local config", origName, item, p.provider)
+			}
 			kept = append(kept, item)
 		default:
 			if _, ok := p.sub.groups[item]; ok {
@@ -417,13 +479,18 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 				continue
 			}
 			if p.sub.proxyNames[item] {
-				needUse = true // group becomes provider-backed
+				// Preserve the exact server subset through the provider with a
+				// whole-name filter instead of widening the group to the pool.
+				if !seenServers[item] {
+					seenServers[item] = true
+					servers = append(servers, item)
+				}
 				continue
 			}
 			return fmt.Errorf("group %q references unknown name %q", origName, item)
 		}
 	}
-	if len(kept) == 0 && !needUse {
+	if len(kept) == 0 && len(servers) == 0 {
 		return fmt.Errorf("group %q has no proxies", origName)
 	}
 
@@ -434,11 +501,18 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 			lines = append(lines, "      - "+yamlString(name))
 		}
 	}
-	if needUse {
-		lines = append(lines, "    use:", "      - "+p.provider)
+	if len(servers) > 0 {
+		filter, err := subsetFilter(servers)
+		if err != nil {
+			return fmt.Errorf("group %q: %w", origName, err)
+		}
+		lines = append(lines, "    use:", "      - "+p.provider, "    filter: "+yamlString(filter))
 	}
 	for _, field := range groupKeptFields {
-		if v, ok := def[field]; ok && v != nil && v != "" && v != false {
+		if len(servers) > 0 && providerFilterField(field) {
+			continue // the synthesized exact subset filter governs the provider
+		}
+		if v, ok := def[field]; ok && v != nil {
 			lines = append(lines, yamlFieldLines(4, field, v)...)
 		}
 	}
@@ -450,6 +524,12 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 // cache file an explicit path inside the container so imported fetches can
 // never clobber local files or other subscriptions.
 func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
+	if p.ruleProviderNames == nil {
+		p.ruleProviderNames = map[string]string{}
+	}
+	if ns, ok := p.ruleProviderNames[name]; ok {
+		return ns, nil // already imported by an earlier rule; emit the entry once
+	}
 	def, ok := p.sub.ruleProviders[name]
 	if !ok {
 		return "", fmt.Errorf("rule-provider %q not found in subscription %s", name, p.provider)
@@ -505,12 +585,29 @@ func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
 		"    behavior: " + behavior,
 	}
 	for _, field := range rpKeptFields {
-		if v, ok := def[field]; ok && v != nil && v != "" && v != 0 {
-			entry = append(entry, yamlFieldLines(4, field, v)...)
+		v, ok := def[field]
+		if !ok || v == nil {
+			continue
 		}
+		if field == "proxy" {
+			// The value names a target in the subscription namespace, so it
+			// must go through the same mapping as rule targets.
+			proxy, ok := v.(string)
+			if !ok {
+				return "", fmt.Errorf("rule-provider %q proxy must be a string", name)
+			}
+			mapped, err := e.mapTarget(p, proxy)
+			if err != nil {
+				return "", fmt.Errorf("rule-provider %q proxy: %w", name, err)
+			}
+			entry = append(entry, yamlFieldLines(4, field, mapped)...)
+			continue
+		}
+		entry = append(entry, yamlFieldLines(4, field, v)...)
 	}
 	entry = append(entry, "    url: "+yamlString(url), "    path: "+yamlString(full))
 	p.ruleProviders = append(p.ruleProviders, rpOut{lines: entry})
+	p.ruleProviderNames[name] = ns
 	return ns, nil
 }
 
@@ -519,10 +616,11 @@ func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
 // keeps the last working policy for that subscription.
 func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, error) {
 	p := &policy{
-		provider:      provider,
-		sub:           sub,
-		visitedGroups: map[string]bool{},
-		usedRPPaths:   map[string]bool{},
+		provider:          provider,
+		sub:               sub,
+		ruleProviderNames: map[string]string{},
+		visitedGroups:     map[string]bool{},
+		usedRPPaths:       map[string]bool{},
 	}
 	var hasMatch bool
 	for _, line := range sub.rules {

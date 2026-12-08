@@ -4,8 +4,9 @@
 #   1. no subscription rules  -> generated config is byte-equivalent to the
 #      master template expansion (Shape A parity, the issue invariant);
 #   2. two subscriptions with different policies -> dispatcher config with
-#      every imported target resolvable (structural checks via python);
-#   3. rule-provider namespacing, server-target pool, deterministic regen;
+#      every imported target resolvable and exact server subsets (python);
+#   3. rule-provider namespacing/reuse, per-server filtered groups,
+#      3x-ui-shaped multi-group partitioning, deterministic regen;
 #   4. mihomo -t accepts the generated configs (when a mihomo binary exists);
 #   5. the IMPORT_RULES gate checks run the REAL entrypoint chain code: the
 #      gate-off/masked-helper defaults, the loud skip when the user's own
@@ -24,7 +25,7 @@ if [[ ! -x "$HELPER" ]]; then
   (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
 fi
 
-WORK="$(mktemp -d /tmp/opencode/subpolicy-test.XXXXXX)"
+WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export CONFIG="default_config.yaml"
 export WORKDIR="$WORK/work/etc/mihomo"
@@ -80,9 +81,11 @@ PROVIDERS_OF() { # (url...) -> exported $PROVIDERS_BLOCK / $PROVIDERS_LIST
 }
 
 helper_build() { # (outdir)
+  local validate=(-no-validate)
+  [[ -n "$MIHOMO_BIN" ]] && validate=(-test-bin "$MIHOMO_BIN")
   apply_config_env "$1"
   "$HELPER" build -template "$TEMPLATE" -workdir "$WORKDIR" \
-    -config-name "$CONFIG" -out "$1" >/dev/null 2>&1
+    -config-name "$CONFIG" -out "$1" "${validate[@]}" >/dev/null 2>&1
 }
 
 envsubst_with() { # (block groups); input must be piped
@@ -238,11 +241,12 @@ for key, rules in sub_rules.items():
             target = parts[2]
         assert target in valid, f"unresolved target {target} in sub-rule {key}: {rule}"
 
-# imported group + provider-pool semantics
+# imported group + exact provider-subset semantics
 assert "SUB1 PROXY" in groups, sorted(groups)
 assert "SUB1 Auto select" in groups, sorted(groups)
 inner = groups["SUB1 Auto select"]
-assert inner["use"] == ["SUB1"], inner          # server refs -> provider pool
+assert inner["use"] == ["SUB1"], inner
+assert inner["filter"] == "^(?:SUB1-One|SUB1-Two)$", inner  # exact referenced subset
 outer = groups["SUB1 PROXY"]
 assert "SUB1 Auto select" in outer["proxies"] and "DIRECT" in outer["proxies"], outer
 
@@ -259,7 +263,7 @@ assert list(sys.argv) == [sys.argv[0], sys.argv[1]]
 print("ok: Shape B structural checks")
 EOF
 
-# rule-provider import + server-target pool appear when the policy uses them
+# rule-provider import + per-server filtered group appear when the policy uses them
 cat > "$WORK/sub1b.yaml" <<'EOF'
 proxies:
   - name: SUB1-One
@@ -296,10 +300,90 @@ assert rps["SUB1 ads"]["url"] == "https://example.com/ads-list.yaml"
 assert rps["SUB1 ads"]["path"] == "rules/SUB1/ads-list.yaml", rps["SUB1 ads"]
 assert rps["SUB1 ads"]["behavior"] == "domain"
 groups = {g["name"]: g for g in cfg["proxy-groups"]}
-assert "SUB1" in groups and groups["SUB1"]["use"] == ["SUB1"], groups      # pool
-assert "DOMAIN,server.test,SUB1" in cfg["sub-rules"]["SUB1"], cfg["sub-rules"]["SUB1"]
+assert "SUB1" not in groups, sorted(groups)                                # no whole-pool group
+assert "SUB1 SUB1-One" in groups, sorted(groups)                          # per-server filtered group
+server_group = groups["SUB1 SUB1-One"]
+assert server_group["use"] == ["SUB1"], server_group
+assert server_group["filter"] == "^(?:SUB1-One)$", server_group
+assert "DOMAIN,server.test,SUB1 SUB1-One" in cfg["sub-rules"]["SUB1"], cfg["sub-rules"]["SUB1"]
 assert "RULE-SET,SUB1 ads,REJECT" in cfg["sub-rules"]["SUB1"]
-print("ok: rule-provider namespace and server-target pool")
+print("ok: rule-provider namespace and per-server filtered group")
+EOF
+
+# 3x-ui-shaped subscription: several groups partition one server pool and one
+# rule targets a single server. Every imported group keeps its exact subset.
+cat > "$WORK/sub1-3xui.yaml" <<'EOF'
+proxies:
+  - name: Finland
+    type: vless
+    server: 10.21.0.1
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000011
+  - name: Germany
+    type: vless
+    server: 10.21.0.2
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000012
+  - name: Japan
+    type: vless
+    server: 10.21.0.3
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000013
+proxy-groups:
+  - name: "🚀 节点选择"
+    type: select
+    proxies:
+      - Finland
+      - Germany
+      - Japan
+  - name: "🇪🇺 EU"
+    type: url-test
+    proxies:
+      - Finland
+      - Germany
+  - name: "🇯🇵 JP"
+    type: select
+    proxies:
+      - Japan
+rules:
+  - DOMAIN,eu.example,🇪🇺 EU
+  - DOMAIN,jp.example,🇯🇵 JP
+  - DOMAIN,jp-one.example,Japan
+  - MATCH,🚀 节点选择
+EOF
+PROVIDERS_OF "$URL1"
+cp "$WORK/sub1-3xui.yaml" "$(cache_for "$URL1")"
+helper_build "$WORK/shape3xui"
+envsubst_with "$(cat "$WORK/shape3xui/block")" "$(cat "$WORK/shape3xui/groups")" < "$TEMPLATE" > "$WORK/shape3xui.yaml"
+python3 - "$WORK/shape3xui.yaml" <<'EOF'
+import sys, yaml
+
+cfg = yaml.safe_load(open(sys.argv[1]))
+groups = {g["name"]: g for g in cfg["proxy-groups"]}
+expected = {
+    "SUB1 🇪🇺 EU": "^(?:Finland|Germany)$",
+    "SUB1 🇯🇵 JP": "^(?:Japan)$",
+    "SUB1 🚀 节点选择": "^(?:Finland|Germany|Japan)$",
+    "SUB1 Japan": "^(?:Japan)$",
+}
+for name, filt in expected.items():
+    assert name in groups, (name, sorted(groups))
+    assert groups[name]["use"] == ["SUB1"], groups[name]
+    assert groups[name]["filter"] == filt, (name, groups[name])
+sub = cfg["sub-rules"]["SUB1"]
+for rule in (
+    "DOMAIN,eu.example,SUB1 🇪🇺 EU",
+    "DOMAIN,jp.example,SUB1 🇯🇵 JP",
+    "DOMAIN,jp-one.example,SUB1 Japan",
+    "MATCH,SUB1 🚀 节点选择",
+):
+    assert rule in sub, (rule, sub)
+# every provider-backed imported group carries an explicit subset filter
+for name, g in groups.items():
+    if name.startswith("SUB1 ") and g.get("use") == ["SUB1"]:
+        assert g.get("filter"), (name, g)
+assert "SUB1" not in groups, sorted(groups)
+print("ok: 3x-ui-shaped multi-group subscription keeps exact server subsets")
 EOF
 
 # restore fixture sub1
@@ -413,6 +497,35 @@ B_MARKERLESS_BLOCK="$(run_entrypoint_gate_env 1 "$NO_MARKER_TEMPLATE" "")"
 expect_eq "markerless skip keeps the template's own rules" \
   "$(envsubst_with "" "" < "$NO_MARKER_TEMPLATE" | normalize)" "$(normalize < "$NO_MARKER_TEMPLATE")"
 
+# BLOCK present but GROUPS missing: a dispatcher without the ROUTING group can
+# never be valid, so import is skipped with a distinct one-shot log, the block
+# stays empty (the file's own rules govern) and the watcher is not started.
+BLOCK_ONLY_TEMPLATE="$WORK/block-only-template.yaml"
+cat > "$BLOCK_ONLY_TEMPLATE" <<'EOF'
+proxy-providers:
+$PROVIDERS_BLOCK
+proxy-groups:
+  - name: USERGROUP
+    type: select
+    proxies: [DIRECT]
+rules:
+  - DOMAIN,user.test,USERGROUP
+  - MATCH,DIRECT
+$SUBPOLICY_BLOCK
+EOF
+B_BLOCK_ONLY="$(run_entrypoint_gate_env 1 "$BLOCK_ONLY_TEMPLATE" "")"
+[[ -z "$B_BLOCK_ONLY" ]] || {
+  echo "FAIL: BLOCK-only template must leave \$SUBPOLICY_BLOCK empty: $B_BLOCK_ONLY"; exit 1; }
+[[ $(gate_count "misses \\\$SUBPOLICY_GROUPS") == "1" ]] || {
+  echo "FAIL: BLOCK-only skip must log exactly once per boot: $(cat "$GATE_LOG")"; exit 1; }
+[[ $(gate_count "subpolicy") == "1" ]] || {
+  echo "FAIL: BLOCK-only skip must log nothing but the skip message: $(cat "$GATE_LOG")"; exit 1; }
+grep -B12 'subpolicy watch -template' "$REPO/entrypoint.sh" | grep -q 'SUBPOLICY_GROUPS' || {
+  echo "FAIL: the watcher start condition must require \$SUBPOLICY_GROUPS"; exit 1; }
+grep -B12 'subpolicy build -template' "$REPO/entrypoint.sh" | grep -q 'SUBPOLICY_GROUPS' || {
+  echo "FAIL: the helper build branch must require \$SUBPOLICY_GROUPS"; exit 1; }
+echo "ok: BLOCK-only template skips import loudly (GROUPS missing, watcher gated)"
+
 B_USERFILE_BLOCK="$(run_entrypoint_gate_env 1 "$TEMPLATE" 0)"
 [[ -z "$B_USERFILE_BLOCK" ]] || {
   echo "FAIL: user-file skip must leave \$SUBPOLICY_BLOCK empty: $B_USERFILE_BLOCK"; exit 1; }
@@ -514,7 +627,20 @@ for tool in ip lsmod apk nft; do
 done
 mkdir -p /etc/mihomo_preset
 cp -r /repo/mihomo-fs/etc/mihomo_preset/template /etc/mihomo_preset/
-printf '%s\n' '#!/bin/sh' 'echo "stub-mihomo version"' > /usr/bin/mihomo
+cat > /usr/bin/mihomo <<'MIHOMO'
+#!/bin/sh
+if [ "$1" = "-t" ]; then
+  echo t >> /t-calls
+  if [ -f /reject-test ]; then
+    echo "stub mihomo: synthetic -t rejection" >&2
+    exit 1
+  fi
+  echo "stub mihomo: config accepted"
+  exit 0
+fi
+echo "stub-mihomo version"
+exit 0
+MIHOMO
 chmod +x /usr/bin/mihomo
 
 # masking wrapper at the gate path: run the REAL helper, then mask the block
@@ -599,6 +725,57 @@ grep -q 'refusing a rules-free config' /boot.log \
   || fail "M1 corner must keep its loud refusal message"
 [ ! -f "$CONFIG_OUT" ] || fail "M1 corner exits before generating the config"
 echo "ok: M1 (build failed, no fallback file) still refuses loudly with exit 1"
+
+# final envsubst validation on the import path: healthy boots validate the
+# exact generated file, and a pre-existing config is protected by the
+# pre-write copy (restored atomically on failure)
+boot_previous() {
+  export SUBPOLICY_MASK_MODE=real
+  rm -rf /work && mkdir -p /work/etc/mihomo
+  printf 'sentinel: previous-boot\n' > /previous-sentinel
+  cp /previous-sentinel /work/etc/mihomo/default_config.yaml
+  rm -f /t-calls
+  export WORKDIR=/work/etc/mihomo CONFIG=default_config.yaml IMPORT_RULES=1
+  bash /repo/entrypoint.sh > /boot.log 2>&1 || return $?
+  return 0
+}
+
+rm -f /reject-test
+rc=0; boot_previous || rc=$?
+[ "$rc" = "0" ] || fail "healthy import boot must not exit (rc=$rc)"
+CONFIG_OUT=/work/etc/mihomo/default_config.yaml
+grep -q 'MATCH,GLOBAL' "$CONFIG_OUT" \
+  || fail "healthy import boot must generate the template rules"
+[ "$(wc -l < /t-calls)" = "2" ] \
+  || fail "healthy import boot must validate helper-composed and final configs (t-calls=$(wc -l < /t-calls))"
+[ ! -e "$CONFIG_OUT.subpolicy-prev" ] \
+  || fail "healthy boot must clean its pre-write copy"
+echo "ok: final config validation on the healthy import path (previous copy cleaned)"
+
+touch /reject-test
+rc=0; boot_previous || rc=$?
+[ "$rc" = "0" ] || fail "validation failure with a previous config must restore, not exit (rc=$rc)"
+cmp /previous-sentinel "$CONFIG_OUT" \
+  || fail "validation failure must restore the previous config bytes"
+grep -q "generated config rejected by 'mihomo -t'" /boot.log \
+  || fail "validation failure must be loud"
+grep -q 'previous config restored' /boot.log \
+  || fail "restoring the previous config must be loud"
+[ ! -e "$CONFIG_OUT.subpolicy-prev" ] \
+  || fail "restore must consume the pre-write copy"
+echo "ok: validation failure restores the previous bind-mounted config atomically"
+
+rm -rf /work && mkdir -p /work/etc/mihomo
+rm -f /t-calls
+export WORKDIR=/work/etc/mihomo CONFIG=default_config.yaml IMPORT_RULES=1 SUBPOLICY_MASK_MODE=real
+rc=0; bash /repo/entrypoint.sh > /boot.log 2>&1 || rc=$?
+[ "$rc" != "0" ] || fail "validation failure without a previous config must exit 1"
+grep -q 'no previous config exists to restore' /boot.log \
+  || fail "missing-previous exit path must be loud"
+[ ! -f /work/etc/mihomo/default_config.yaml ] \
+  || fail "an invalid generated config must not be left behind for exec"
+echo "ok: validation failure without any previous config exits 1 instead of exec'ing it"
+rm -f /reject-test
 
 # IMPORT_RULES=1 with a user-defined config file: the user's own rules stand
 # byte-identical, the skip is loud and distinct, no subpolicy runs at all

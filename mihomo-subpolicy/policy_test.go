@@ -109,7 +109,8 @@ func fragmentForDocs(t *testing.T, env *envInfo, docs map[string]string) fragmen
 	}
 	// stateDir "" = pure extraction without last-good retention, the
 	// semantics the pre-retention tests assert.
-	return buildFragment(env, providers2(), caches, "")
+	frag, _ := buildFragment(env, providers2(), caches, "")
+	return frag
 }
 
 func TestShapeAStaysDefault(t *testing.T) {
@@ -149,29 +150,37 @@ func TestRemapShapes(t *testing.T) {
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("remapped rules mismatch:\n got: %v\nwant: %v", got, want)
 	}
-	// server references live inside the imported group (use: SUB1); a separate
-	// pool group appears only when a rule targets a server directly.
-	if p.poolNeeded {
-		t.Fatal("group-internal server references must not create the pool group")
-	}
-	// direct rule target naming a subscription server: pool group required
+	// server references live inside the imported group: the group is
+	// provider-backed but must keep the exact referenced subset via filter.
+	// A separate filtered group appears only when a rule targets a server
+	// directly.
 	p2, err := e.buildPolicy("SUB1", mustParseSub(t,
 		"proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,allow.test,Finland\n"))
 	if err != nil {
 		t.Fatalf("buildPolicy(server target): %v", err)
 	}
-	if !p2.poolNeeded || p2.poolName != "SUB1" {
-		t.Fatalf("direct server target must map to the pool group, got pool %q", p2.poolName)
+	if want := "DOMAIN,allow.test,SUB1 Finland"; p2.resolvedRules[0] != want {
+		t.Fatalf("direct server target must map to its filtered group %q, got %q", want, p2.resolvedRules[0])
 	}
-	// no group imports expected there
-	if len(p2.groups) != 0 {
-		t.Fatalf("unexpected groups:\n%s", strings.Join(p2.groups, "\n---\n"))
+	if len(p2.groups) != 1 {
+		t.Fatalf("expected one filtered server group, got:\n%s", strings.Join(p2.groups, "\n---\n"))
+	}
+	if !strings.Contains(p2.groups[0], `"SUB1 Finland"`) ||
+		!strings.Contains(p2.groups[0], `    filter: "^(?:Finland)$"`) ||
+		!strings.Contains(p2.groups[0], "      - SUB1") {
+		t.Fatalf("direct server target must use a filtered provider group:\n%s", p2.groups[0])
 	}
 	if len(p.groups) != 2 {
 		t.Fatalf("expected two imported groups, got:\n%s", strings.Join(p.groups, "\n---\n"))
 	}
 	if !strings.Contains(p.groups[0], `"SUB1 Auto select"`) || !strings.Contains(p.groups[0], "      - SUB1") {
 		t.Fatalf("inner group must be namespaced and provider-backed:\n%s", p.groups[0])
+	}
+	if !strings.Contains(p.groups[0], `    filter: "^(?:Finland|Germany)$"`) {
+		t.Fatalf("inner group must preserve its exact server subset:\n%s", p.groups[0])
+	}
+	if strings.Contains(p.groups[0], "proxies:") {
+		t.Fatalf("server subset must not be expanded to the whole pool:\n%s", p.groups[0])
 	}
 	if !strings.Contains(p.groups[1], `"SUB1 PROXY"`) || !strings.Contains(p.groups[1], `"SUB1 Auto select"`) || !strings.Contains(p.groups[1], "      - \"DIRECT\"") {
 		t.Fatalf("outer group must reference inner group and DIRECT:\n%s", p.groups[1])
@@ -183,6 +192,101 @@ func TestRemapShapes(t *testing.T) {
 	if !strings.Contains(rp, `  "SUB1 ads":`) || !strings.Contains(rp, `path: "rules/SUB1/ads.yaml"`) ||
 		!strings.Contains(rp, "behavior: domain") || !strings.Contains(rp, `url: "https://example.com/ads.yaml"`) {
 		t.Fatalf("imported rule-provider is wrong:\n%s", rp)
+	}
+}
+
+// A multi-server subscription must keep each group's exact server subset and
+// a rule targeting one server must target a per-server filtered group, never
+// the whole subscription pool.
+func TestGroupServerSubsetsStayExact(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+proxies:
+  - {name: Finland, type: vless}
+  - {name: Germany, type: vless}
+  - {name: Japan, type: vless}
+proxy-groups:
+  - name: EU
+    type: url-test
+    proxies: [Finland, Germany]
+  - name: JP
+    type: select
+    proxies: [Japan]
+rules:
+  - DOMAIN,eu.test,EU
+  - DOMAIN,jp.test,JP
+  - DOMAIN,one.test,Japan
+  - MATCH,EU
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("buildPolicy: %v", err)
+	}
+	wantRules := []string{
+		"DOMAIN,eu.test,SUB1 EU",
+		"DOMAIN,jp.test,SUB1 JP",
+		"DOMAIN,one.test,SUB1 Japan",
+		"MATCH,SUB1 EU",
+	}
+	if strings.Join(p.resolvedRules, "|") != strings.Join(wantRules, "|") {
+		t.Fatalf("rule targets must point at the filtered groups:\n got: %v\nwant: %v", p.resolvedRules, wantRules)
+	}
+	groups := strings.Join(p.groups, "\n---\n")
+	for _, want := range []string{
+		`"SUB1 EU"`,
+		`    filter: "^(?:Finland|Germany)$"`,
+		`"SUB1 JP"`,
+		`    filter: "^(?:Japan)$"`,
+		`"SUB1 Japan"`,
+		`    filter: "^(?:Japan)$"`,
+	} {
+		if !strings.Contains(groups, want) {
+			t.Fatalf("missing %q in generated groups:\n%s", want, groups)
+		}
+	}
+	// The only group that may legitimately name all three servers is the
+	// per-server group filter for Japan; no imported multi-server group may
+	// have been widened to the whole pool.
+	if strings.Contains(groups, "Finland|Germany|Japan") {
+		t.Fatalf("a group was widened to the whole pool:\n%s", groups)
+	}
+	if strings.Contains(groups, "  - name: \"SUB1\"\n") {
+		t.Fatalf("a whole-pool group must not be generated:\n%s", groups)
+	}
+
+	// a name Mihomo's backtick-separated filter syntax cannot express must be
+	// rejected instead of silently widening the subset
+	bad := "proxies:\n  - {name: \"Fin`land\", type: vless}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [\"Fin`land\"]}\nrules:\n  - MATCH,PROXY\n"
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, bad)); err == nil ||
+		!strings.Contains(err.Error(), "cannot be expressed") {
+		t.Fatalf("an inexpressible subset must reject the policy, got %v", err)
+	}
+}
+
+func TestRuleProviderReferencedTwiceImportedOnce(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+rules:
+  - RULE-SET,ads,REJECT
+  - RULE-SET,ads,DIRECT
+  - MATCH,DIRECT
+rule-providers:
+  ads:
+    behavior: domain
+    format: yaml
+    url: https://example.com/ads.yaml
+    path: ./rules/a/ads.yaml
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("buildPolicy: %v", err)
+	}
+	if len(p.ruleProviders) != 1 {
+		t.Fatalf("the same rule-provider must be emitted once, got %d", len(p.ruleProviders))
+	}
+	wantRules := []string{"RULE-SET,SUB1 ads,REJECT", "RULE-SET,SUB1 ads,DIRECT", "MATCH,DIRECT"}
+	if strings.Join(p.resolvedRules, "|") != strings.Join(wantRules, "|") {
+		t.Fatalf("both rules must use the namespaced provider:\n got: %v\nwant: %v", p.resolvedRules, wantRules)
 	}
 }
 
@@ -348,8 +452,8 @@ func TestFragmentDeterminism(t *testing.T) {
 	env := mustEnv(t, shapeABase)
 	sub2Doc := strings.Replace(sub1Doc, "allow.test", "block.test", 1)
 	providers := providers2()
-	a := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
-	b := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
+	a, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
+	b, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc), "SUB2": []byte(sub2Doc)}, "")
 	if a.digest() != b.digest() {
 		t.Fatal("fragments must be deterministic")
 	}
@@ -426,19 +530,24 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 	providers := providers2()
 	state := t.TempDir()
 
-	frag1 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc)}, state)
+	frag1, plan1 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(sub1Doc)}, state)
 	if !fragActive(frag1, "SUB1") {
 		t.Fatalf("working policy must activate: %v", frag1.active)
 	}
+	// a fresh mapping is only a candidate until the caller commits the plan
+	if _, ok := retainedLastGood(state, "SUB1"); ok {
+		t.Fatal("retention must not be written before the activation commit")
+	}
+	plan1.commit()
 	retained, ok := retainedLastGood(state, "SUB1")
 	if !ok || !bytes.Equal(retained, []byte(sub1Doc)) {
-		t.Fatal("a mapped policy must retain its content for the provider")
+		t.Fatal("a committed policy must retain its content for the provider")
 	}
 
 	badFresh := "rules:\n  - DOMAIN,x.test,NOSUCH\n"
 
 	// fresh content parses but its policy cannot be mapped -> last good kept
-	frag2 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
+	frag2, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
 	if !fragActive(frag2, "SUB1") {
 		t.Fatalf("unmappable fresh content must keep the last working policy, got %v", frag2.active)
 	}
@@ -456,21 +565,13 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 	}
 
 	// exactly the same fresh content without retained state drops the policy
-	frag3 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, "")
+	frag3, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, "")
 	if fragActive(frag3, "SUB1") || frag3.block != emitDefaultBlock() {
 		t.Fatalf("without retained state the policy must drop: %v", frag3.active)
 	}
 
-	// distinct event: fresh fetch legitimately carries no rules -> the option
-	// drops by design even though a last-good policy is retained
-	noRules := "proxies:\n  - {name: Finland, type: vless}\n"
-	frag4 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(noRules)}, state)
-	if fragActive(frag4, "SUB1") || frag4.block != emitDefaultBlock() {
-		t.Fatalf("legitimate rules removal must drop the option despite retention: %v", frag4.active)
-	}
-
 	// a parse hiccup also falls back to the retained policy
-	frag5 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte("rules: [unclosed\n")}, state)
+	frag5, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte("rules: [unclosed\n")}, state)
 	if !fragActive(frag5, "SUB1") || frag5.digest() != frag1.digest() {
 		t.Fatalf("fresh parse failure must keep the last working policy: %v", frag5.active)
 	}
@@ -484,16 +585,33 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 	// a later good fetch refreshes the retention; a following failure then
 	// keeps the NEW policy, not the historical one
 	good2 := "rules:\n  - DOMAIN,other.test,REJECT\n  - MATCH,DIRECT\n"
-	frag6 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(good2)}, state)
+	frag6, plan6 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(good2)}, state)
 	if !fragActive(frag6, "SUB1") {
 		t.Fatalf("fresh good content must activate: %v", frag6.active)
 	}
+	plan6.commit()
 	if retained3, ok := retainedLastGood(state, "SUB1"); !ok || !bytes.Equal(retained3, []byte(good2)) {
 		t.Fatal("the refreshed content must be retained")
 	}
-	frag7 := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
+	frag7, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
 	if !fragActive(frag7, "SUB1") || frag7.digest() != frag6.digest() {
 		t.Fatal("the follow-up failure must keep the refreshed last working policy")
+	}
+
+	// distinct event: fresh fetch legitimately carries no rules -> the option
+	// drops and its retained content is purged immediately, so a later import
+	// error cannot resurrect it
+	noRules := "proxies:\n  - {name: Finland, type: vless}\n"
+	frag4, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(noRules)}, state)
+	if fragActive(frag4, "SUB1") || frag4.block != emitDefaultBlock() {
+		t.Fatalf("legitimate rules removal must drop the option despite retention: %v", frag4.active)
+	}
+	if _, ok := retainedLastGood(state, "SUB1"); ok {
+		t.Fatal("a confirmed rules removal must purge the retained content immediately")
+	}
+	frag8, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
+	if fragActive(frag8, "SUB1") || frag8.block != emitDefaultBlock() {
+		t.Fatalf("after a confirmed removal an import error must keep nothing: %v", frag8.active)
 	}
 }
 
@@ -517,15 +635,16 @@ proxy-groups:
 	envWithAlias := mustEnv(t, aliasBase)
 	goodDoc := "rules:\n  - DST-PORT,53,ALIASGROUP\n  - MATCH,DIRECT\n"
 	state := t.TempDir()
-	frag1 := buildFragment(envWithAlias, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
+	frag1, plan1 := buildFragment(envWithAlias, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
 	if !fragActive(frag1, "SUB1") {
 		t.Fatalf("good content must map against the alias env: %v", frag1.active)
 	}
+	plan1.commit()
 
 	// the template no longer knows ALIASGROUP: the cache (and the retained
 	// last-good content, which holds the same doc) both fail there
 	env := mustEnv(t, strings.Replace(aliasBase, "proxy-groups:\n  - name: ALIASGROUP\n    type: select\n    proxies: [DIRECT]\n", "", 1))
-	frag2 := buildFragment(env, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
+	frag2, _ := buildFragment(env, providers2(), map[string][]byte{"SUB1": []byte(goodDoc)}, state)
 	if fragActive(frag2, "SUB1") || frag2.block != emitDefaultBlock() {
 		t.Fatalf("content that cannot map anywhere must not stay active: %v", frag2.active)
 	}
@@ -568,5 +687,158 @@ func TestNestedMapKeysQuoted(t *testing.T) {
 	}
 	if v, ok := child["e: f"].(bool); !ok || !v {
 		t.Fatalf("crafted grandchild key must survive:\n%s", out)
+	}
+}
+
+// --------------------------------------------------------------------------
+// P2: explicit local-name collisions are rejected instead of silently binding
+// the subscription's group/rule target to the local template name.
+// --------------------------------------------------------------------------
+
+func TestLocalNameCollisionRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+	}{
+		{
+			"rule target collides with a local group",
+			"proxy-groups:\n  - {name: SELECTOR, type: select, proxies: [DIRECT]}\nrules:\n  - MATCH,SELECTOR\n",
+		},
+		{
+			"group reference collides with a local group",
+			"proxy-groups:\n  - {name: AUTO, type: select, proxies: [DIRECT]}\n  - {name: PROXY, type: select, proxies: [AUTO]}\nrules:\n  - MATCH,PROXY\n",
+		},
+		{
+			"rule-provider proxy collides with a local group",
+			"proxy-groups:\n  - {name: AUTO, type: select, proxies: [DIRECT]}\nrules:\n  - RULE-SET,ads,REJECT\nrule-providers:\n  ads:\n    behavior: domain\n    url: https://example.com/ads.yaml\n    proxy: AUTO\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := mustEnv(t, shapeABase)
+			_, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
+			if err == nil {
+				t.Fatal("a name collision with the local template group must reject the policy")
+			}
+			if !strings.Contains(err.Error(), "name collision with local template group") {
+				t.Fatalf("error must name the collision clearly, got: %v", err)
+			}
+		})
+	}
+}
+
+// --------------------------------------------------------------------------
+// P2: rule-provider `proxy` is a target in the subscription namespace and
+// must be remapped exactly like rule targets.
+// --------------------------------------------------------------------------
+
+func TestRuleProviderProxyRemapped(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+proxies:
+  - {name: Finland, type: vless}
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [Finland]
+rules:
+  - RULE-SET,via-group,REJECT
+  - RULE-SET,via-server,DIRECT
+  - RULE-SET,builtin,REJECT
+  - RULE-SET,local,REJECT
+  - MATCH,DIRECT
+rule-providers:
+  via-group:
+    behavior: domain
+    url: https://example.com/a.yaml
+    proxy: PROXY
+  via-server:
+    behavior: domain
+    url: https://example.com/b.yaml
+    proxy: Finland
+  builtin:
+    behavior: domain
+    url: https://example.com/c.yaml
+    proxy: DIRECT
+  local:
+    behavior: domain
+    url: https://example.com/d.yaml
+    proxy: SELECTOR
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("buildPolicy: %v", err)
+	}
+	providers := strings.Join(func() []string {
+		var out []string
+		for _, rp := range p.ruleProviders {
+			out = append(out, strings.Join(rp.lines, "\n"))
+		}
+		return out
+	}(), "\n")
+	for _, want := range []string{
+		`proxy: "SUB1 PROXY"`,
+		`proxy: "SUB1 Finland"`,
+		`proxy: "DIRECT"`,
+		`proxy: "SELECTOR"`,
+	} {
+		if !strings.Contains(providers, want) {
+			t.Fatalf("missing %q in rule-provider entries:\n%s", want, providers)
+		}
+	}
+	groups := strings.Join(p.groups, "\n")
+	if !strings.Contains(groups, `"SUB1 Finland"`) || !strings.Contains(groups, `filter: "^(?:Finland)$"`) {
+		t.Fatalf("server-target proxy must create its filtered group:\n%s", groups)
+	}
+}
+
+// --------------------------------------------------------------------------
+// P2: present-but-false/zero/empty group options must survive the round trip
+// instead of being replaced by Mihomo defaults.
+// --------------------------------------------------------------------------
+
+func TestExplicitFalseAndZeroGroupFieldsRendered(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+proxy-groups:
+  - name: PROXY
+    type: select
+    proxies: [DIRECT]
+    lazy: false
+    hidden: true
+    interval: 0
+    url: ""
+rules:
+  - MATCH,PROXY
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("buildPolicy: %v", err)
+	}
+	if len(p.groups) != 1 {
+		t.Fatalf("expected one group, got %d", len(p.groups))
+	}
+	rendered := "proxy-groups:\n" + p.groups[0] + "\n"
+	var back struct {
+		Groups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte(rendered), &back); err != nil {
+		t.Fatalf("rendered group must stay valid YAML: %v\n%s", err, rendered)
+	}
+	if len(back.Groups) != 1 {
+		t.Fatalf("expected one parsed group:\n%s", rendered)
+	}
+	g := back.Groups[0]
+	if v, ok := g["lazy"].(bool); !ok || v {
+		t.Fatalf("lazy: false must stay explicit, got %#v", g["lazy"])
+	}
+	if v, ok := g["hidden"].(bool); !ok || !v {
+		t.Fatalf("hidden: true must stay explicit, got %#v", g["hidden"])
+	}
+	if v, ok := g["interval"].(int); !ok || v != 0 {
+		t.Fatalf("interval: 0 must stay explicit, got %#v", g["interval"])
+	}
+	if v, ok := g["url"].(string); !ok || v != "" {
+		t.Fatalf("empty string must stay explicit, got %#v", g["url"])
 	}
 }

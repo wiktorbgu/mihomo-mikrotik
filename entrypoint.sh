@@ -828,7 +828,14 @@ SUBPOLICY_DEFAULT_RULES
 
 SUBPOLICY_BLOCK=""
 SUBPOLICY_GROUPS=""
-if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+SUBPOLICY_BOOT_VALIDATE=0
+SUBPOLICY_PREV_CONFIG="$WORKDIR/$CONFIG.subpolicy-prev"
+if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] \
+   && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null \
+   && grep -qF '$SUBPOLICY_GROUPS' "$TEMPLATE_FILE" 2>/dev/null; then
+  # the import path owns the generated config from here on: validate the final
+  # envsubst result before exec'ing Mihomo with it
+  SUBPOLICY_BOOT_VALIDATE=1
   SUBPOLICY_BUILD_ERR=""
   if ! /usr/bin/subpolicy build -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -out "$WORKDIR/.subpolicy"; then
     # сборка может упасть, но helper обязан оставить дефолтный блок правил
@@ -856,6 +863,15 @@ if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin
     log "subpolicy: helper succeeded but wrote no/empty rules block; using the plain template rules block"
     SUBPOLICY_BLOCK=$(subpolicy_default_rules)
   fi
+elif [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] \
+     && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null \
+     && ! grep -qF '$SUBPOLICY_GROUPS' "$TEMPLATE_FILE" 2>/dev/null; then
+  # Импорт требует оба маркера: без $SUBPOLICY_GROUPS диспетчер ROUTING не
+  # внедряется, и собранный конфиг невалиден. Такой шаблон не управляется
+  # subpolicy: громкий однократный лог, пустой блок (правила задаёт сам файл),
+  # watcher не запускается.
+  log "subpolicy: import skipped: template defines \$SUBPOLICY_BLOCK but misses \$SUBPOLICY_GROUPS; the config file's own rules govern"
+  SUBPOLICY_BLOCK=""
 elif [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
   # плейсхолдер несёт секцию rules целиком — пустое значение оставило бы конфиг без правил;
   # сюда же попадает IMPORT_RULES=1 при неисполнимом helper: громкое предупреждение, тот же блок
@@ -879,14 +895,47 @@ export SUBPOLICY_GROUPS
 
 # если это шаблон, заполняем переменными конфиг файл
 if [ "${ENVSUBST:-1}" -eq 1 ]; then
+  # keep the pre-boot config of the bind-mounted volume so a final validation
+  # failure can be rolled back atomically instead of exec'ing an invalid file
+  if [ "${SUBPOLICY_BOOT_VALIDATE:-0}" = "1" ] && [ -f "$WORKDIR/$CONFIG" ]; then
+    if ! cp -f "$WORKDIR/$CONFIG" "$SUBPOLICY_PREV_CONFIG"; then
+      SUBPOLICY_PREV_CONFIG=""
+      log "subpolicy: cannot keep a pre-write copy of $WORKDIR/$CONFIG; a validation failure will not be able to restore it"
+    fi
+  fi
   envsubst < "$TEMPLATE_FILE" > "$WORKDIR/$CONFIG"
+fi
+
+# The helper already validated its composed candidate, but envsubst is the
+# final writer: validate the exact file Mihomo is about to exec. Master and
+# disabled paths (IMPORT_RULES off) are untouched.
+if [ "${SUBPOLICY_BOOT_VALIDATE:-0}" = "1" ]; then
+  if mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG"; then
+    rm -f "$SUBPOLICY_PREV_CONFIG"
+  else
+    log "subpolicy: generated config rejected by 'mihomo -t'; refusing to start an invalid config"
+    if [ -n "$SUBPOLICY_PREV_CONFIG" ] && [ -f "$SUBPOLICY_PREV_CONFIG" ]; then
+      if mv -f "$SUBPOLICY_PREV_CONFIG" "$WORKDIR/$CONFIG"; then
+        log "subpolicy: previous config restored after the validation failure"
+      else
+        log "subpolicy: failed to restore the previous config; exiting instead of exec'ing an invalid one"
+        exit 1
+      fi
+    else
+      log "subpolicy: no previous config exists to restore; exiting instead of exec'ing an invalid one"
+      rm -f "$WORKDIR/$CONFIG"
+      exit 1
+    fi
+  fi
 fi
 
 # фоновый наблюдатель subpolicy: перечитывает кэш подписок и применяет обновлённые
 # правила через перезагрузку конфигурации Mihomo (PUT /configs) без перезапуска
 # контейнера. Частота скачиваний остаётся PROVIDER_INTERVAL самих подписок;
 # наблюдатель лишь замечает свежие кэши (проверка каждые 10 секунд, чтение локальных файлов).
-if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null; then
+if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] \
+   && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null \
+   && grep -qF '$SUBPOLICY_GROUPS' "$TEMPLATE_FILE" 2>/dev/null; then
   /usr/bin/subpolicy watch -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -interval 10s &
 fi
 

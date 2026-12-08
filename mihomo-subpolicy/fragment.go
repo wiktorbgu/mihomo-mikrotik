@@ -21,21 +21,48 @@ func (f fragment) digest() string {
 	return shortHash(f.block + "\x00" + f.groups)
 }
 
+// retentionPlan describes the last-good writes that may only be committed
+// after the composed config passed validation and activation succeeded.
+// Confirmed removals (a successful fetch without rules) are purged directly in
+// extractPolicies: they are facts of the fetched content, not derived policy,
+// so a later import error must not resurrect them.
+type retentionPlan struct {
+	stateDir string
+	content  map[string][]byte
+}
+
+// commit writes the plan atomically per provider. It is a no-op for a plan
+// without a state dir (tests) or without mapped providers.
+func (plan retentionPlan) commit() {
+	if plan.stateDir == "" {
+		return
+	}
+	names := make([]string, 0, len(plan.content))
+	for name := range plan.content {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		retainLastGood(plan.stateDir, name, plan.content[name])
+	}
+}
+
 // buildFragment renders both placeholders for the current cache state.
 // Without any active policy the block stays the exact template rules block
 // (Shape A parity with the previous container behavior).
 // stateDir (the $WORKDIR/.subpolicy state directory, "" disables retention)
 // holds the last successfully mapped content per provider: fresh content
 // that cannot be parsed/mapped falls back to it so a rules-import error
-// keeps the subscription's last working policy.
-func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) fragment {
+// keeps the subscription's last working policy. The returned retention plan
+// must only be committed after validation + activation succeeded.
+func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) (fragment, retentionPlan) {
 	var fb fragment
-	policies, notes := extractPolicies(env, providers, caches, stateDir)
+	policies, notes, plan := extractPolicies(env, providers, caches, stateDir)
 	fb.notes = notes
 
 	if len(policies) == 0 {
 		fb.block = emitDefaultBlock()
-		return fb
+		return fb, plan
 	}
 
 	// deduplicate identical resolved policies (same panel on two subs):
@@ -62,7 +89,7 @@ func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]b
 	for _, p := range canonical {
 		fb.active = append(fb.active, p.canonicalKey)
 	}
-	return fb
+	return fb, plan
 }
 
 // mapContent is the full per-provider mapping pipeline: parse one
@@ -79,13 +106,16 @@ func mapContent(env *envInfo, pv httpProvider, content []byte) (*policy, error) 
 // extractPolicies parses every provider cache and maps its policy. A provider
 // whose fresh fetch carries no rules contributes nothing (and its routing
 // option disappears on the next regeneration) — that is a legitimate content
-// change, kept distinct from failures. Fresh content that fails to parse or
-// map falls back to the retained last successfully mapped content so the
-// subscription's working policy survives the error; without any retained
-// content the provider contributes nothing (as before).
-func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) ([]*policy, []string) {
+// change, kept distinct from failures. Confirmed removal also purges that
+// provider's retained content immediately, so a later import error can never
+// resurrect a policy the subscription already dropped. Fresh content that
+// fails to parse or map falls back to the retained last successfully mapped
+// content so the subscription's working policy survives the error; without
+// any retained content the provider contributes nothing (as before).
+func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) ([]*policy, []string, retentionPlan) {
 	var policies []*policy
 	var notes []string
+	plan := retentionPlan{stateDir: stateDir, content: map[string][]byte{}}
 	for _, pv := range providers {
 		content, ok := caches[pv.name]
 		if !ok || len(bytes.TrimSpace(content)) == 0 {
@@ -94,6 +124,7 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 		}
 		sub, perr := readCache(content)
 		if perr == nil && !sub.hasRules {
+			purgeLastGood(stateDir, pv.name)
 			notes = append(notes, "provider "+pv.name+" carries no rules")
 			continue
 		}
@@ -107,7 +138,7 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 			mapped = p
 		}
 		if mapped != nil {
-			retainLastGood(stateDir, pv.name, content)
+			plan.content[pv.name] = content
 			policies = append(policies, mapped)
 			continue
 		}
@@ -123,7 +154,7 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 		}
 		notes = append(notes, fail)
 	}
-	return policies, notes
+	return policies, notes, plan
 }
 
 // lastGoodDirName is the subdirectory of the state dir that retains the last
@@ -135,9 +166,11 @@ func lastGoodPath(stateDir, provider string) string {
 }
 
 // retainLastGood stores the subscription content whose policy just mapped
-// successfully. Retention is content-level: the regular extract pipeline
-// re-derives the rendered fragment from it, so the retained policy always
-// stays consistent with the live namespace mapping.
+// successfully. Callers only invoke it through retentionPlan.commit(), i.e.
+// after the composed config was validated and activated. Retention is
+// content-level: the regular extract pipeline re-derives the rendered
+// fragment from it, so the retained policy always stays consistent with the
+// live namespace mapping.
 func retainLastGood(stateDir, provider string, content []byte) {
 	if stateDir == "" {
 		return
@@ -158,6 +191,19 @@ func retainLastGood(stateDir, provider string, content []byte) {
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		logf("cannot update %s: %v", path, err)
+	}
+}
+
+// purgeLastGood deletes the retained content of one provider. It is called
+// when a successful fetch proves the subscription no longer carries rules:
+// keeping the old policy around would let a later import error resurrect it.
+func purgeLastGood(stateDir, provider string) {
+	if stateDir == "" {
+		return
+	}
+	path := lastGoodPath(stateDir, provider)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		logf("cannot purge %s: %v", path, err)
 	}
 }
 
@@ -238,46 +284,20 @@ func emitPolicyBlock(all, canonical []*policy) string {
 }
 
 // emitGroups renders the $SUBPOLICY_GROUPS fragment: the dispatcher group
-// (options from all policies) plus pool and imported groups (canonical only),
-// sorted by name for determinism.
+// (options from all policies) plus imported groups (canonical only), sorted
+// by name for determinism. Filtered single-server groups are part of the
+// imported group set already.
 func emitGroups(all []*policy) string {
-	var entries []string
-	entries = append(entries, routingGroupEntry(all))
+	entries := []string{routingGroupEntry(all)}
 
-	var pools, imported []string
-	for _, p := range all {
-		if p.poolNeeded && !p.isDeduped(all) {
-			pools = append(pools, strings.Join([]string{
-				"  - name: " + yamlString(p.poolName),
-				"    type: select",
-				"    use:",
-				"      - " + p.provider,
-			}, "\n"))
-		}
-	}
+	var imported []string
 	for _, g := range sortedGroupEntries(all) {
 		imported = append(imported, g)
 	}
-	sort.Strings(pools)
 	sort.Strings(imported)
 
-	entries = append(entries, pools...)
 	entries = append(entries, imported...)
 	return strings.Join(entries, "\n")
-}
-
-// isDeduped reports whether this policy shares another one's sub-rule set
-// (identical resolved rules), so its own artifacts stay suppressed.
-func (p *policy) isDeduped(all []*policy) bool {
-	for _, other := range all {
-		if other == p {
-			continue
-		}
-		if other.canonicalKey == p.canonicalKey {
-			return true
-		}
-	}
-	return false
 }
 
 func routingGroupEntry(policies []*policy) string {

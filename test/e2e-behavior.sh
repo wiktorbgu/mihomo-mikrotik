@@ -23,7 +23,7 @@ HELPER="${HELPER:-$REPO/mihomo-subpolicy/subpolicy}"
 TEMPLATE="$REPO/mihomo-fs/etc/mihomo_preset/template/default_config.yaml"
 MIHOMO_BIN="${MIHOMO_BIN:?set MIHOMO_BIN to a locally built mihomo binary (pinned version)}"
 
-WORK="$(mktemp -d /tmp/opencode/subpolicy-e2e.XXXXXX)"
+WORK="$(mktemp -d)"
 PIDS=""
 # propagate the suite's own verdict as the exit code: errexit applies inside
 # the EXIT trap (a failing kill would abort the trap with its own status), so
@@ -192,7 +192,7 @@ count_get() { grep -c "GET /$1" "$WORK/hits.log" 2>/dev/null || true; }
 
 # --- boot exactly like the entrypoint ----------------------------------------
 "$HELPER" build -template "$TEMPLATE" -workdir "$ETCDIR" -config-name "$CONFIG" \
-  -out "$WORK/.subpolicy" >/dev/null 2>"$WORK/build.log"
+  -out "$WORK/.subpolicy" -test-bin "$MIHOMO_BIN" >/dev/null 2>"$WORK/build.log"
 env SUBPOLICY_BLOCK="$(cat "$WORK/.subpolicy/block")" \
     SUBPOLICY_GROUPS="$(cat "$WORK/.subpolicy/groups")" \
     envsubst < "$TEMPLATE" > "$ETCDIR/$CONFIG"

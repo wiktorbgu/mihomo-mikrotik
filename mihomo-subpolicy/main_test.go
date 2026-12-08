@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,6 +97,7 @@ func newGateRegenerator(t *testing.T) (*regenerator, string, []byte) {
 		"    url: https://panel.example.com/sub1\n" +
 		"    interval: 3600\n" +
 		"\n" +
+		"$SUBPOLICY_GROUPS\n" +
 		"$SUBPOLICY_BLOCK\n")
 	if err := os.WriteFile(tpl, tplBytes, 0o644); err != nil {
 		t.Fatal(err)
@@ -121,7 +123,7 @@ func sub1CachePath(dir string) string {
 // candidate tmp file stays untouched) and must run a full cycle — and emit
 // the new bytes — when a cache appears, changes, or the template changes.
 func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
-	r, dir, tplBytes := newGateRegenerator(t)
+	r, dir, _ := newGateRegenerator(t)
 	tmpPath := r.opts.configPath() + ".subpolicy-tmp"
 	tmpMtime := func() (int64, bool) {
 		st, err := os.Stat(tmpPath)
@@ -132,7 +134,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 	}
 
 	// cycle 1: first full cycle (Shape A, no cache yet) writes the candidate
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 1: %v", err)
 	}
 	m1, ok := tmpMtime()
@@ -144,7 +146,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 	}
 
 	// cycle 2: nothing changed -> skipped, candidate untouched
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 2: %v", err)
 	}
 	m2, ok := tmpMtime()
@@ -160,7 +162,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 	if err := os.WriteFile(cache, []byte("rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 3: %v", err)
 	}
 	m3, _ := tmpMtime()
@@ -172,7 +174,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 	}
 
 	// cycle 4: nothing changed -> skipped again
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 4: %v", err)
 	}
 	if m4, _ := tmpMtime(); m4 != m3 {
@@ -184,7 +186,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 	if err := os.Chtimes(r.opts.template, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 5: %v", err)
 	}
 	if m5, _ := tmpMtime(); m5 == m3 {
@@ -195,7 +197,7 @@ func TestRegenGateSkipsUnchangedInputs(t *testing.T) {
 // The candidate file content must track a cache-only mtime/size change even
 // when bytes end up identical (probes the mtime+size granularity).
 func TestRegenGateRunsOnMtimeOnlyChange(t *testing.T) {
-	r, dir, tplBytes := newGateRegenerator(t)
+	r, dir, _ := newGateRegenerator(t)
 	tmpPath := r.opts.configPath() + ".subpolicy-tmp"
 	cache := sub1CachePath(dir)
 	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
@@ -204,14 +206,14 @@ func TestRegenGateRunsOnMtimeOnlyChange(t *testing.T) {
 	if err := os.WriteFile(cache, []byte("rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 1: %v", err)
 	}
 	m1, ok := tmpMtimeAt(tmpPath)
 	if !ok {
 		t.Fatal("cycle 1 must write the candidate")
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 2: %v", err)
 	}
 	if m2, _ := tmpMtimeAt(tmpPath); m2 != m1 {
@@ -221,7 +223,7 @@ func TestRegenGateRunsOnMtimeOnlyChange(t *testing.T) {
 	if err := os.Chtimes(cache, future, future); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("cycle 3: %v", err)
 	}
 	if m3, _ := tmpMtimeAt(tmpPath); m3 == m1 {
@@ -268,7 +270,7 @@ func TestValidationRejectionNoteDedupes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	r, wdir, tplBytes := newGateRegenerator(t)
+	r, wdir, _ := newGateRegenerator(t)
 	r.opts.noValidate = false
 	r.opts.testBin = bin
 	cache := sub1CachePath(wdir)
@@ -282,7 +284,7 @@ func TestValidationRejectionNoteDedupes(t *testing.T) {
 	logFile := captureLogf(t)
 	runCycle := func(label string) {
 		t.Helper()
-		if err := r.regenCycle(tplBytes); err != nil {
+		if err := r.regenCycle(); err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
 	}
@@ -451,7 +453,7 @@ func TestRegenRefusesEmptyFragment(t *testing.T) {
 	snap := r.regenSnapshot(nil)
 
 	// cycle 1: empty produced fragment -> refused, nothing applied
-	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}, retentionPlan{}); err != nil {
 		t.Fatalf("refusal must not error: %v", err)
 	}
 	if got := countRejections(); got != 1 {
@@ -468,7 +470,7 @@ func TestRegenRefusesEmptyFragment(t *testing.T) {
 	}
 
 	// cycle 2: a whitespace-only fragment is the same anomaly -> deduplicated
-	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{block: " \n"}); err != nil {
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{block: " \n"}, retentionPlan{}); err != nil {
 		t.Fatalf("refusal must not error: %v", err)
 	}
 	if got := countRejections(); got != 1 {
@@ -480,11 +482,11 @@ func TestRegenRefusesEmptyFragment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shape A: %v", err)
 	}
-	healthy := buildFragment(env, providers, readCaches(wdir, providers), r.opts.outDir)
+	healthy, healthyPlan := buildFragment(env, providers, readCaches(wdir, providers), r.opts.outDir)
 	if strings.TrimSpace(healthy.block) == "" {
 		t.Fatalf("fixture must produce a healthy block: %q", healthy.block)
 	}
-	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy); err != nil {
+	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy, healthyPlan); err != nil {
 		t.Fatalf("healthy apply: %v", err)
 	}
 	if got := countRejections(); got != 1 {
@@ -499,7 +501,7 @@ func TestRegenRefusesEmptyFragment(t *testing.T) {
 	}
 
 	// cycle 4: the anomaly returns after a healthy fragment -> logged again
-	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}, retentionPlan{}); err != nil {
 		t.Fatalf("refusal must not error: %v", err)
 	}
 	if got := countRejections(); got != 2 {
@@ -521,11 +523,11 @@ func TestRegenAfterRefusalResumesOnInputChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shape A: %v", err)
 	}
-	healthy := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
-	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy); err != nil {
+	healthy, healthyPlan := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
+	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy, healthyPlan); err != nil {
 		t.Fatalf("healthy apply: %v", err)
 	}
-	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}); err != nil {
+	if err := r.applyFragment(tplBytes, []byte(current), snap, fragment{}, retentionPlan{}); err != nil {
 		t.Fatalf("refusal must not error: %v", err)
 	}
 
@@ -537,7 +539,7 @@ func TestRegenAfterRefusalResumesOnInputChange(t *testing.T) {
 	if err := os.WriteFile(cache, []byte("rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.regenCycle(tplBytes); err != nil {
+	if err := r.regenCycle(); err != nil {
 		t.Fatalf("next real cycle: %v", err)
 	}
 	cand := fileBytes(t, tmpPath)
@@ -574,5 +576,416 @@ func TestApiDoRequestDeadline(t *testing.T) {
 	}
 	if elapsed > 10*time.Second {
 		t.Fatalf("wedged request waited too long: %v", elapsed)
+	}
+}
+
+// --------------------------------------------------------------------------
+// Boot validation: build validates the composed config before committing
+// retention; a rejected candidate emits the fallback and keeps the previous
+// last-good content. A confirmed removal purges retention immediately.
+// --------------------------------------------------------------------------
+
+func newBuildFixture(t *testing.T) (dir, tplPath, cachePath string) {
+	t.Helper()
+	dir = t.TempDir()
+	tplPath = filepath.Join(dir, "template.yaml")
+	tplBytes := []byte("proxy-providers:\n" +
+		"$PROVIDERS_BLOCK\n" +
+		"proxy-groups:\n" +
+		"  - name: SELECTOR\n" +
+		"    type: select\n" +
+		"    proxies: [DIRECT]\n" +
+		"$SUBPOLICY_GROUPS\n" +
+		"\n" +
+		"$SUBPOLICY_BLOCK\n")
+	if err := os.WriteFile(tplPath, tplBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PROVIDERS_BLOCK", "  SUB1:\n    type: http\n    url: \"https://panel.example.com/sub1\"\n    interval: 3600")
+	t.Setenv("PROVIDERS_LIST", "      - SUB1\n")
+	cachePath = sub1CachePath(dir)
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, tplPath, cachePath
+}
+
+func writeCache(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runBuildFixture(t *testing.T, dir, tplPath, outDir, testBin string) int {
+	t.Helper()
+	return runBuild([]string{
+		"-template", tplPath,
+		"-workdir", dir,
+		"-config-name", "config.yaml",
+		"-out", outDir,
+		"-test-bin", testBin,
+	})
+}
+
+func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	out := filepath.Join(dir, "out")
+	witness := filepath.Join(dir, "validated.yaml")
+	accept := filepath.Join(dir, "accept-mihomo")
+	if err := os.WriteFile(accept, []byte("#!/bin/sh\ncp \"$5\" \""+witness+"\" || exit 1\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	reject := filepath.Join(dir, "reject-mihomo")
+	if err := os.WriteFile(reject, []byte("#!/bin/sh\necho 'synthetic validation rejection' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	goodA := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
+	writeCache(t, cache, goodA)
+	// first-ever candidate rejected: fallback, no retention at all
+	if code := runBuildFixture(t, dir, tplPath, out, reject); code == 0 {
+		t.Fatal("rejected first candidate must exit nonzero")
+	}
+	assertDefaultFragment(t, out)
+	if _, ok := retainedLastGood(out, "SUB1"); ok {
+		t.Fatal("a rejected first candidate must not retain anything")
+	}
+	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
+		t.Fatalf("healthy build must succeed, got %d", code)
+	}
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+		t.Fatal("a validated policy must retain its content")
+	}
+	if validated := fileBytes(t, witness); !strings.Contains(validated, "MATCH,ROUTING") || !strings.Contains(validated, "sub-rules:") {
+		t.Fatalf("the validated candidate must be the composed dispatcher config:\n%s", validated)
+	}
+
+	// a fresh mapping whose composed config is rejected must not replace A
+	goodB := "rules:\n  - DOMAIN,b.test,REJECT\n  - MATCH,DIRECT\n"
+	writeCache(t, cache, goodB)
+	if code := runBuildFixture(t, dir, tplPath, out, reject); code == 0 {
+		t.Fatal("rejected composed config must exit nonzero")
+	}
+	assertDefaultFragment(t, out)
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+		t.Fatalf("a rejected candidate must not replace the previous last-good content, got %q", got)
+	}
+
+	// a later accepted B replaces A only after validation
+	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
+		t.Fatalf("accepted B must succeed, got %d", code)
+	}
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodB {
+		t.Fatal("the validated B content must become the new last-good content")
+	}
+
+	// a successful fetch without rules purges retention immediately
+	writeCache(t, cache, "proxies:\n  - {name: Finland, type: vless}\n")
+	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
+		t.Fatalf("rules removal must build cleanly, got %d", code)
+	}
+	if _, ok := retainedLastGood(out, "SUB1"); ok {
+		t.Fatal("confirmed rules removal must purge the retained content")
+	}
+
+	// after the removal a fresh import error must keep nothing (no resurrection)
+	writeCache(t, cache, "rules:\n  - DOMAIN,x.test,NOSUCH\n")
+	runBuildFixture(t, dir, tplPath, out, accept)
+	if _, ok := retainedLastGood(out, "SUB1"); ok {
+		t.Fatal("a later import error must not resurrect the purged retention")
+	}
+	assertDefaultFragment(t, out)
+}
+
+// --------------------------------------------------------------------------
+// Transactional activation: the active config file stays byte-identical until
+// the staged candidate was accepted by PUT /configs; the next successful
+// cycle converges. Retention is committed only after activation.
+// --------------------------------------------------------------------------
+
+func TestReloadFailureLeavesActiveConfigUntouched(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	writeCache(t, cache, "rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	previous := "placeholder: previous\n"
+	if err := os.WriteFile(cfgPath, []byte(previous), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var fail = true
+	var putPaths []string
+	var stagedContent []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPut || req.URL.Path != "/configs" {
+			http.NotFound(w, req)
+			return
+		}
+		var payload struct {
+			Path string `json:"path"`
+		}
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		putPaths = append(putPaths, payload.Path)
+		if fail {
+			http.Error(w, "synthetic controller rejection", http.StatusInternalServerError)
+			return
+		}
+		buf, err := os.ReadFile(payload.Path)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		stagedContent = buf
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+
+	opts := newOptions()
+	opts.workdir = dir
+	opts.configName = "config.yaml"
+	opts.outDir = filepath.Join(dir, ".subpolicy")
+	opts.template = tplPath
+	opts.noValidate = true
+	opts.noApply = false
+	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
+
+	if err := r.regenCycle(); err == nil {
+		t.Fatal("a rejected PUT must surface as a cycle error")
+	} else if !strings.Contains(err.Error(), "reload staged config") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := fileBytes(t, cfgPath); got != previous {
+		t.Fatalf("failed reload must leave the active file byte-identical\n--- want ---\n%s\n--- got ---\n%s", previous, got)
+	}
+	if _, ok := retainedLastGood(opts.outDir, "SUB1"); ok {
+		t.Fatal("failed activation must not commit retention")
+	}
+	for _, path := range putPaths {
+		if path == cfgPath {
+			t.Fatalf("must never point Mihomo at the canonical config before acceptance: %q", path)
+		}
+	}
+
+	fail = false
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("next successful cycle must converge: %v", err)
+	}
+	active := fileBytes(t, cfgPath)
+	if !strings.Contains(active, "MATCH,ROUTING") {
+		t.Fatalf("successful cycle must activate the candidate:\n%s", active)
+	}
+	if string(stagedContent) != active {
+		t.Fatalf("PUT must have loaded exactly the bytes that become active\n--- staged ---\n%s\n--- active ---\n%s", stagedContent, active)
+	}
+	if _, ok := retainedLastGood(opts.outDir, "SUB1"); !ok {
+		t.Fatal("retention must be committed after successful activation")
+	}
+	if len(putPaths) < 2 || putPaths[len(putPaths)-1] == cfgPath {
+		t.Fatalf("expected a successful staged PUT, got %v", putPaths)
+	}
+}
+
+// --------------------------------------------------------------------------
+// A wedged `mihomo -t` must be killed at the bounded validation deadline and
+// reported through the ordinary rejection error.
+// --------------------------------------------------------------------------
+
+func TestValidateKillsSlowTestBinary(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "slow-mihomo")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	candidate := filepath.Join(dir, "candidate.yaml")
+	if err := os.WriteFile(candidate, []byte("rules: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := validationTimeoutOverride
+	validationTimeoutOverride = 150 * time.Millisecond
+	defer func() { validationTimeoutOverride = old }()
+
+	start := time.Now()
+	_, err := validateConfig(bin, dir, candidate)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("a slow validation binary must fail the deadline")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deadline must surface as a timeout error, got %v", err)
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("validation ran past its deadline: %v", elapsed)
+	}
+}
+
+// --------------------------------------------------------------------------
+// API unavailable != pool dead: a failed provider-status read must not make
+// the controller switch the live selection away. The note is deduplicated and
+// the next readable cycle resumes normal evaluation.
+// --------------------------------------------------------------------------
+
+func TestProviderAPIErrorKeepsSelection(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := saveSelectionState(stateDir, selectionRecord{
+		Applied: "ROUTING SUB1", Mode: "manual", Provider: "SUB1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var puts int
+	var failRead = true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case req.Method == http.MethodGet && req.URL.Path == "/proxies/ROUTING":
+			_, _ = w.Write([]byte(`{"now":"ROUTING SUB1","all":["ROUTING SUB1","ROUTING SUB2"]}`))
+		case req.Method == http.MethodGet && req.URL.Path == "/providers/proxies/SUB1":
+			if failRead {
+				http.Error(w, "synthetic API outage", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"name":"SUB1","proxies":[{"name":"a","alive":true,"history":[{"delay":100}]}]}`))
+		case req.Method == http.MethodGet && req.URL.Path == "/providers/proxies/SUB2":
+			_, _ = w.Write([]byte(`{"name":"SUB2","proxies":[{"name":"b","alive":true,"history":[{"delay":5}]}]}`))
+		case req.Method == http.MethodPut:
+			puts++
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+
+	logFile := captureLogf(t)
+	r := &regenerator{
+		opts:          options{outDir: stateDir},
+		poolLastGood:  map[string]poolStatus{},
+		poolLastAlive: map[string]int{},
+	}
+	for i := 0; i < 2; i++ {
+		if err := r.selectionCycle(); err != nil {
+			t.Fatalf("cycle %d: API errors must not fail the selection cycle: %v", i+1, err)
+		}
+	}
+	if puts != 0 {
+		t.Fatalf("a failed provider read must not drive a selection change, got %d PUTs", puts)
+	}
+	note := "provider SUB1 status is unreadable (API unavailable)"
+	if got := strings.Count(fileBytes(t, logFile), note); got != 1 {
+		t.Fatalf("steady-state API failure must be logged once, got %d\n%s", got, fileBytes(t, logFile))
+	}
+	if rec := loadSelectionState(stateDir); rec.Applied != "ROUTING SUB1" || rec.Mode != "manual" {
+		t.Fatalf("selection state must stay untouched: %+v", rec)
+	}
+
+	failRead = false
+	if err := r.selectionCycle(); err != nil {
+		t.Fatalf("readable cycle: %v", err)
+	}
+	if puts != 0 {
+		t.Fatalf("sticky live manual selection must not be overridden, got %d PUTs", puts)
+	}
+	if r.lastPoolError != "" {
+		t.Fatalf("a readable cycle must reset the dedupe memory, got %q", r.lastPoolError)
+	}
+}
+
+// --------------------------------------------------------------------------
+// The watch loop re-reads a changed template and stops managing it when the
+// fresh content no longer carries both markers.
+// --------------------------------------------------------------------------
+
+func TestWatchReloadsTemplateAndStopsOnMarkerRemoval(t *testing.T) {
+	r, _, _ := newGateRegenerator(t)
+	tmpPath := r.opts.configPath() + ".subpolicy-tmp"
+
+	// first cycle reads the on-disk template and writes the candidate
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("cycle 1: %v", err)
+	}
+	if got := fileBytes(t, tmpPath); !strings.Contains(got, "proxy-providers:") {
+		t.Fatalf("cycle 1 must generate from the template:\n%s", got)
+	}
+
+	// template content changes: the next full cycle must use the new bytes
+	fresh := []byte("mixed-port: 1234\nproxy-providers:\n" +
+		"  SUB1:\n" +
+		"    type: http\n" +
+		"    url: https://panel.example.com/sub1\n" +
+		"$SUBPOLICY_GROUPS\n" +
+		"$SUBPOLICY_BLOCK\n")
+	if err := os.WriteFile(r.opts.template, fresh, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("cycle 2: %v", err)
+	}
+	if got := fileBytes(t, tmpPath); !strings.Contains(got, "mixed-port: 1234") {
+		t.Fatalf("a changed template must be re-read on the next cycle:\n%s", got)
+	}
+
+	// markers removed: management stops with a single loud line
+	logFile := captureLogf(t)
+	if err := os.WriteFile(r.opts.template, []byte("mixed-port: 9999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("marker removal must stop without error: %v", err)
+	}
+	if !r.stopped {
+		t.Fatal("marker removal must stop the watch loop")
+	}
+	note := "no longer carries the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS markers"
+	if got := strings.Count(fileBytes(t, logFile), note); got != 1 {
+		t.Fatalf("marker removal must be logged exactly once, got %d\n%s", got, fileBytes(t, logFile))
+	}
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("stopped regenerator must stay quiet: %v", err)
+	}
+	if got := strings.Count(fileBytes(t, logFile), note); got != 1 {
+		t.Fatalf("stopped regenerator must not log again, got %d", got)
+	}
+}
+
+// A validation rejection in the watcher must keep the previous last-good
+// content and leave the active config untouched (no retention from invalid B).
+func TestWatcherValidationRejectionKeepsRetention(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	goodA := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
+	writeCache(t, cache, "rules:\n  - DOMAIN,b.test,REJECT\n  - MATCH,DIRECT\n")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	previous := "placeholder: previous\n"
+	if err := os.WriteFile(cfgPath, []byte(previous), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, ".subpolicy")
+	retainLastGood(outDir, "SUB1", []byte(goodA))
+	reject := filepath.Join(dir, "reject-mihomo")
+	if err := os.WriteFile(reject, []byte("#!/bin/sh\necho 'synthetic rejection' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := newOptions()
+	opts.workdir = dir
+	opts.configName = "config.yaml"
+	opts.outDir = outDir
+	opts.template = tplPath
+	opts.noValidate = false
+	opts.noApply = false
+	opts.testBin = reject
+	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
+	if err := r.regenCycle(); err != nil {
+		t.Fatalf("validation rejection must be non-fatal: %v", err)
+	}
+	if got := fileBytes(t, cfgPath); got != previous {
+		t.Fatalf("rejected candidate must not touch the active config:\n%s", got)
+	}
+	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != goodA {
+		t.Fatalf("rejected candidate must not replace last-good A, got %q", got)
+	}
+	if _, err := os.Stat(cfgPath + ".subpolicy-tmp"); err == nil {
+		t.Fatal("rejected candidate file must be removed")
 	}
 }
