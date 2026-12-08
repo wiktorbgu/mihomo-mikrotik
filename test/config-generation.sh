@@ -12,8 +12,11 @@
 #      gate-off/masked-helper defaults, the loud skip when the user's own
 #      config file governs, and a single warning per boot for each reason;
 #   6. enabled-gate boot guard (Docker): helper exit 0 with a missing/emptied
-#      block file must fall through to the same loud default-block path, and
-#      the unreachable-fallback (M1) boot still exits 1.
+#      block file must fall through to the same loud default-block path, the
+#      unreachable-fallback (M1) boot still exits 1, final-validation failure
+#      restores the previous config and leaves last-good untouched, and a
+#      healthy boot persists a deferred retention plan without committing it;
+#   7. the final mihomo -t has a bounded timeout and returns the timeout cause.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -246,7 +249,7 @@ assert "SUB1 PROXY" in groups, sorted(groups)
 assert "SUB1 Auto select" in groups, sorted(groups)
 inner = groups["SUB1 Auto select"]
 assert inner["use"] == ["SUB1"], inner
-assert inner["filter"] == "^(?:SUB1-One|SUB1-Two)$", inner  # exact referenced subset
+assert inner["filter"] == "^(?:SUB1-One|SUB1-Two)\\z", inner  # exact referenced subset
 outer = groups["SUB1 PROXY"]
 assert "SUB1 Auto select" in outer["proxies"] and "DIRECT" in outer["proxies"], outer
 
@@ -304,7 +307,7 @@ assert "SUB1" not in groups, sorted(groups)                                # no 
 assert "SUB1 SUB1-One" in groups, sorted(groups)                          # per-server filtered group
 server_group = groups["SUB1 SUB1-One"]
 assert server_group["use"] == ["SUB1"], server_group
-assert server_group["filter"] == "^(?:SUB1-One)$", server_group
+assert server_group["filter"] == "^(?:SUB1-One)\\z", server_group
 assert "DOMAIN,server.test,SUB1 SUB1-One" in cfg["sub-rules"]["SUB1"], cfg["sub-rules"]["SUB1"]
 assert "RULE-SET,SUB1 ads,REJECT" in cfg["sub-rules"]["SUB1"]
 print("ok: rule-provider namespace and per-server filtered group")
@@ -361,10 +364,10 @@ import sys, yaml
 cfg = yaml.safe_load(open(sys.argv[1]))
 groups = {g["name"]: g for g in cfg["proxy-groups"]}
 expected = {
-    "SUB1 🇪🇺 EU": "^(?:Finland|Germany)$",
-    "SUB1 🇯🇵 JP": "^(?:Japan)$",
-    "SUB1 🚀 节点选择": "^(?:Finland|Germany|Japan)$",
-    "SUB1 Japan": "^(?:Japan)$",
+    "SUB1 🇪🇺 EU": "^(?:Finland|Germany)\\z",
+    "SUB1 🇯🇵 JP": "^(?:Japan)\\z",
+    "SUB1 🚀 节点选择": "^(?:Finland|Germany|Japan)\\z",
+    "SUB1 Japan": "^(?:Japan)\\z",
 }
 for name, filt in expected.items():
     assert name in groups, (name, sorted(groups))
@@ -565,6 +568,36 @@ print("ok: gate-off and helper-masked cold starts (no ROUTING group, no sub-rule
 EOF
 
 # ---------------------------------------------------------------------------
+# 4c. bounded final `mihomo -t` (N3): the entrypoint helper must kill a
+#     wedged validation binary at the deadline and return the timeout code,
+#     which routes into the same restore/exit path.
+# ---------------------------------------------------------------------------
+VALIDATE_FN="$(sed -n '/^subpolicy_mihomo_test()/,/^}/p' "$REPO/entrypoint.sh")"
+[[ -n "$VALIDATE_FN" ]] || { echo "FAIL: subpolicy_mihomo_test not found"; exit 1; }
+grep -q "timed out after" "$REPO/entrypoint.sh" \
+  || { echo "FAIL: the validation timeout cause is not logged"; exit 1; }
+mkdir -p "$WORK/slow-bin"
+cat > "$WORK/slow-bin/mihomo" <<'EOF'
+#!/bin/sh
+sleep 5
+EOF
+chmod +x "$WORK/slow-bin/mihomo"
+(
+  set +e
+  SUBPOLICY_VALIDATE_TIMEOUT=1
+  WORKDIR="$WORK" CONFIG=default_config.yaml
+  eval "$VALIDATE_FN"
+  PATH="$WORK/slow-bin:$PATH"
+  start=$(date +%s)
+  rc=0; subpolicy_mihomo_test >/dev/null 2>&1 || rc=$?
+  elapsed=$(( $(date +%s) - start ))
+  [[ "$rc" = "124" ]] || { echo "FAIL: slow mihomo -t rc=$rc (want 124)"; exit 1; }
+  [[ "$elapsed" -lt 5 ]] || { echo "FAIL: slow mihomo -t was not bounded (${elapsed}s)"; exit 1; }
+)
+[[ $? -eq 0 ]] || exit 1
+echo "ok: final mihomo -t is bounded and returns the timeout cause"
+
+# ---------------------------------------------------------------------------
 # 5. degraded boot: any `subpolicy build` failure must emit the unchanged
 #    default template rules block (parity fallback), never an empty block
 # ---------------------------------------------------------------------------
@@ -611,6 +644,9 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
       DNS_NAMESERVER DNS_PROXY_SERVER_NAMESERVER DNS_FAKE_IP_RANGE DNS_FAKE_IP_TTL DNS_FAKE_IP_FILTER \
       DNS_FAKE_IP_FILTER_MODE LOADBALANCE_STRATEGY DNS_FAKE_IP_FILTER_MODE PROVIDERS_BLOCK PROVIDERS_LIST > "$WORK/boot.env"
     printf 'export TUN=1\n' >> "$WORK/boot.env"
+    # the real entrypoint rebuilds PROVIDERS_BLOCK from SUB<n> variables, so
+    # the probe must provide them (the prebuilt PROVIDERS_BLOCK is overwritten)
+    printf 'export SUB1=%q\nexport SUB2=%q\n' "$URL1" "$URL2" >> "$WORK/boot.env"
 
     cat > "$WORK/boot-guard-probe.sh" <<'PROBE'
 # the entrypoint needs bash ([[ ]] and process substitution) and a real
@@ -631,8 +667,14 @@ cat > /usr/bin/mihomo <<'MIHOMO'
 #!/bin/sh
 if [ "$1" = "-t" ]; then
   echo t >> /t-calls
+  # the helper validates its own candidate under .subpolicy/build-candidate-*;
+  # the reviewer repro needs that one accepted while the final envsubst file
+  # is rejected, so retention must not advance.
+  case "$5" in
+    */.subpolicy/build-candidate-*) echo "stub mihomo: helper candidate accepted"; exit 0 ;;
+  esac
   if [ -f /reject-test ]; then
-    echo "stub mihomo: synthetic -t rejection" >&2
+    echo "stub mihomo: synthetic final-config rejection" >&2
     exit 1
   fi
   echo "stub mihomo: config accepted"
@@ -731,9 +773,20 @@ echo "ok: M1 (build failed, no fallback file) still refuses loudly with exit 1"
 # pre-write copy (restored atomically on failure)
 boot_previous() {
   export SUBPOLICY_MASK_MODE=real
-  rm -rf /work && mkdir -p /work/etc/mihomo
+  rm -rf /work && mkdir -p /work/etc/mihomo/proxies /work/etc/mihomo/.subpolicy/lastgood
   printf 'sentinel: previous-boot\n' > /previous-sentinel
   cp /previous-sentinel /work/etc/mihomo/default_config.yaml
+  printf 'retained-good-A\n' > /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml
+  # a real provider cache makes the helper produce a non-empty retention plan
+  sub1_url=$(printf '%s\n' "$PROVIDERS_BLOCK" | sed -n '/^  SUB1:/,/^  SUB2:/{s/^    url: "\(.*\)"/\1/p}')
+  cache_path="/work/etc/mihomo/proxies/$(printf '%s' "$sub1_url" | md5sum | cut -d' ' -f1)"
+  cat > "$cache_path" <<'CACHE'
+proxies:
+  - {name: Probe-One, type: vless}
+rules:
+  - DOMAIN,probe.test,REJECT
+  - MATCH,DIRECT
+CACHE
   rm -f /t-calls
   export WORKDIR=/work/etc/mihomo CONFIG=default_config.yaml IMPORT_RULES=1
   bash /repo/entrypoint.sh > /boot.log 2>&1 || return $?
@@ -744,26 +797,36 @@ rm -f /reject-test
 rc=0; boot_previous || rc=$?
 [ "$rc" = "0" ] || fail "healthy import boot must not exit (rc=$rc)"
 CONFIG_OUT=/work/etc/mihomo/default_config.yaml
-grep -q 'MATCH,GLOBAL' "$CONFIG_OUT" \
-  || fail "healthy import boot must generate the template rules"
+grep -q 'MATCH,ROUTING' "$CONFIG_OUT" \
+  || fail "healthy import boot must generate the dispatcher config"
 [ "$(wc -l < /t-calls)" = "2" ] \
   || fail "healthy import boot must validate helper-composed and final configs (t-calls=$(wc -l < /t-calls))"
 [ ! -e "$CONFIG_OUT.subpolicy-prev" ] \
   || fail "healthy boot must clean its pre-write copy"
-echo "ok: final config validation on the healthy import path (previous copy cleaned)"
+# deferred retention: the plan exists, but last-good is still the previous
+# boot's content because the core API has not answered in this probe
+[ -f /work/etc/mihomo/.subpolicy/retention-plan.json ] \
+  || { ls -la /work/etc/mihomo/.subpolicy /work/etc/mihomo/proxies 2>&1; cat /boot.log; fail "healthy boot must persist the deferred retention plan"; }
+cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+  || fail "healthy boot must not advance last-good before controller activation"
+echo "ok: final config validation on the healthy import path (plan deferred, last-good untouched)"
 
 touch /reject-test
 rc=0; boot_previous || rc=$?
 [ "$rc" = "0" ] || fail "validation failure with a previous config must restore, not exit (rc=$rc)"
 cmp /previous-sentinel "$CONFIG_OUT" \
   || fail "validation failure must restore the previous config bytes"
+cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+  || fail "final-validation rejection must leave the previous last-good untouched"
+[ ! -e /work/etc/mihomo/.subpolicy/retention-plan.json ] \
+  || fail "final-validation rejection must discard the deferred retention plan"
 grep -q "generated config rejected by 'mihomo -t'" /boot.log \
   || fail "validation failure must be loud"
 grep -q 'previous config restored' /boot.log \
   || fail "restoring the previous config must be loud"
 [ ! -e "$CONFIG_OUT.subpolicy-prev" ] \
   || fail "restore must consume the pre-write copy"
-echo "ok: validation failure restores the previous bind-mounted config atomically"
+echo "ok: validation failure restores config and leaves last-good untouched (plan discarded)"
 
 rm -rf /work && mkdir -p /work/etc/mihomo
 rm -f /t-calls
@@ -817,6 +880,8 @@ PROBE
       "$PROBE_IMG" sh /probe.sh \
       || { echo "FAIL: in-container boot-guard probe failed"; exit 1; }
   fi
+else
+  echo "SKIP: Docker unavailable; enabled-gate boot-guard probes not run"
 fi
 
 # ---------------------------------------------------------------------------

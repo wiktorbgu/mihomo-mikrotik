@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dlclark/regexp2"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -166,7 +167,7 @@ func TestRemapShapes(t *testing.T) {
 		t.Fatalf("expected one filtered server group, got:\n%s", strings.Join(p2.groups, "\n---\n"))
 	}
 	if !strings.Contains(p2.groups[0], `"SUB1 Finland"`) ||
-		!strings.Contains(p2.groups[0], `    filter: "^(?:Finland)$"`) ||
+		!strings.Contains(p2.groups[0], `    filter: "^(?:Finland)\\z"`) ||
 		!strings.Contains(p2.groups[0], "      - SUB1") {
 		t.Fatalf("direct server target must use a filtered provider group:\n%s", p2.groups[0])
 	}
@@ -176,7 +177,7 @@ func TestRemapShapes(t *testing.T) {
 	if !strings.Contains(p.groups[0], `"SUB1 Auto select"`) || !strings.Contains(p.groups[0], "      - SUB1") {
 		t.Fatalf("inner group must be namespaced and provider-backed:\n%s", p.groups[0])
 	}
-	if !strings.Contains(p.groups[0], `    filter: "^(?:Finland|Germany)$"`) {
+	if !strings.Contains(p.groups[0], `    filter: "^(?:Finland|Germany)\\z"`) {
 		t.Fatalf("inner group must preserve its exact server subset:\n%s", p.groups[0])
 	}
 	if strings.Contains(p.groups[0], "proxies:") {
@@ -190,7 +191,7 @@ func TestRemapShapes(t *testing.T) {
 	}
 	rp := strings.Join(p.ruleProviders[0].lines, "\n")
 	if !strings.Contains(rp, `  "SUB1 ads":`) || !strings.Contains(rp, `path: "rules/SUB1/ads.yaml"`) ||
-		!strings.Contains(rp, "behavior: domain") || !strings.Contains(rp, `url: "https://example.com/ads.yaml"`) {
+		!strings.Contains(rp, `behavior: "domain"`) || !strings.Contains(rp, `url: "https://example.com/ads.yaml"`) {
 		t.Fatalf("imported rule-provider is wrong:\n%s", rp)
 	}
 }
@@ -234,11 +235,11 @@ rules:
 	groups := strings.Join(p.groups, "\n---\n")
 	for _, want := range []string{
 		`"SUB1 EU"`,
-		`    filter: "^(?:Finland|Germany)$"`,
+		`    filter: "^(?:Finland|Germany)\\z"`,
 		`"SUB1 JP"`,
-		`    filter: "^(?:Japan)$"`,
+		`    filter: "^(?:Japan)\\z"`,
 		`"SUB1 Japan"`,
-		`    filter: "^(?:Japan)$"`,
+		`    filter: "^(?:Japan)\\z"`,
 	} {
 		if !strings.Contains(groups, want) {
 			t.Fatalf("missing %q in generated groups:\n%s", want, groups)
@@ -787,7 +788,7 @@ rule-providers:
 		}
 	}
 	groups := strings.Join(p.groups, "\n")
-	if !strings.Contains(groups, `"SUB1 Finland"`) || !strings.Contains(groups, `filter: "^(?:Finland)$"`) {
+	if !strings.Contains(groups, `"SUB1 Finland"`) || !strings.Contains(groups, `filter: "^(?:Finland)\\z"`) {
 		t.Fatalf("server-target proxy must create its filtered group:\n%s", groups)
 	}
 }
@@ -840,5 +841,205 @@ rules:
 	}
 	if v, ok := g["url"].(string); !ok || v != "" {
 		t.Fatalf("empty string must stay explicit, got %#v", g["url"])
+	}
+}
+
+// --------------------------------------------------------------------------
+// B1: a subscription SERVER whose name collides with any local name must be
+// rejected at all three binding points, exactly like a colliding group.
+// --------------------------------------------------------------------------
+
+func TestServerLocalNameCollisionRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+	}{
+		{
+			"rule target",
+			"proxies:\n  - {name: SELECTOR, type: vless}\nrules:\n  - DOMAIN,one.test,SELECTOR\n",
+		},
+		{
+			"group server reference",
+			"proxies:\n  - {name: SELECTOR, type: vless}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [SELECTOR]}\nrules:\n  - MATCH,PROXY\n",
+		},
+		{
+			"rule-provider proxy",
+			"proxies:\n  - {name: SELECTOR, type: vless}\nrules:\n  - RULE-SET,ads,REJECT\nrule-providers:\n  ads:\n    behavior: domain\n    url: https://example.com/ads.yaml\n    proxy: SELECTOR\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := mustEnv(t, shapeABase)
+			_, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
+			if err == nil {
+				t.Fatal("a subscription server colliding with a local name must reject the policy")
+			}
+			if !strings.Contains(err.Error(), "name collision with local template group") {
+				t.Fatalf("error must name the collision clearly, got: %v", err)
+			}
+			if !strings.Contains(err.Error(), `"SELECTOR"`) {
+				t.Fatalf("error must identify the colliding name, got: %v", err)
+			}
+		})
+	}
+}
+
+// N1: a proxy-group and a rule-provider may share a name in Mihomo. Generated
+// group names and rule-provider names need separate collision namespaces.
+func TestServerGroupAndRuleProviderMayShareName(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+proxies:
+  - {name: ads, type: vless}
+rules:
+  - DOMAIN,one.test,ads
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+rule-providers:
+  ads:
+    behavior: domain
+    url: https://example.com/ads.yaml
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("a server group and rule-provider sharing a name must import: %v", err)
+	}
+	groups := strings.Join(p.groups, "\n")
+	if !strings.Contains(groups, `"SUB1 ads"`) || !strings.Contains(groups, `filter: "^(?:ads)\\z"`) {
+		t.Fatalf("missing the filtered server group:\n%s", groups)
+	}
+	if len(p.ruleProviders) != 1 {
+		t.Fatalf("expected one rule-provider, got %d", len(p.ruleProviders))
+	}
+	rp := strings.Join(p.ruleProviders[0].lines, "\n")
+	if !strings.Contains(rp, `  "SUB1 ads":`) {
+		t.Fatalf("rule-provider must keep its own namespace:\n%s", rp)
+	}
+	want := []string{"DOMAIN,one.test,SUB1 ads", "RULE-SET,SUB1 ads,REJECT", "MATCH,DIRECT"}
+	if strings.Join(p.resolvedRules, "|") != strings.Join(want, "|") {
+		t.Fatalf("resolved rules mismatch:\n got: %v\nwant: %v", p.resolvedRules, want)
+	}
+}
+
+// --------------------------------------------------------------------------
+// S1: behavior is a closed allowlist and is rendered as a quoted scalar, so a
+// subscription value can never inject YAML.
+// --------------------------------------------------------------------------
+
+func TestRuleProviderBehaviorAllowlist(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	for _, behavior := range []string{"domain", "ipcidr", "classical"} {
+		doc := "rules:\n  - RULE-SET,ads,REJECT\n  - MATCH,DIRECT\nrule-providers:\n  ads:\n    behavior: " + behavior + "\n    url: https://example.com/ads.yaml\n"
+		p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+		if err != nil {
+			t.Fatalf("allowed behavior %q rejected: %v", behavior, err)
+		}
+		rp := strings.Join(p.ruleProviders[0].lines, "\n")
+		if !strings.Contains(rp, `behavior: "`+behavior+`"`) {
+			t.Fatalf("behavior %q must be quoted and intact:\n%s", behavior, rp)
+		}
+	}
+	crafted := "rules:\n  - RULE-SET,ads,REJECT\n  - MATCH,DIRECT\nrule-providers:\n  ads:\n    behavior: \"domain\\nrules:\\n  - MATCH,DIRECT\"\n    url: https://example.com/ads.yaml\n"
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, crafted)); err == nil ||
+		!strings.Contains(err.Error(), "unsupported behavior") {
+		t.Fatalf("a crafted behavior payload must reject the policy, got %v", err)
+	}
+}
+
+// --------------------------------------------------------------------------
+// B3: optional rule-provider string fields authored empty are absent; false
+// and 0 remain explicit (the group lazy:false case lives in
+// TestExplicitFalseAndZeroGroupFieldsRendered).
+// --------------------------------------------------------------------------
+
+func TestEmptyRuleProviderStringFieldsTreatedAsAbsent(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := `
+rules:
+  - RULE-SET,ads,REJECT
+  - MATCH,DIRECT
+rule-providers:
+  ads:
+    behavior: domain
+    format: ""
+    url: https://example.com/ads.yaml
+    proxy: ""
+    interval: 0
+    size-limit: 0
+`
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("empty optional strings must be treated as absent: %v", err)
+	}
+	rp := strings.Join(p.ruleProviders[0].lines, "\n")
+	for _, absent := range []string{"proxy:", "format:"} {
+		if strings.Contains(rp, absent) {
+			t.Fatalf("empty %s field must not be emitted:\n%s", absent, rp)
+		}
+	}
+	for _, present := range []string{"interval: 0", "size-limit: 0"} {
+		if !strings.Contains(rp, present) {
+			t.Fatalf("explicit %s must stay rendered:\n%s", present, rp)
+		}
+	}
+	if len(p.resolvedRules) == 0 || !strings.Contains(p.resolvedRules[0], "RULE-SET,SUB1 ads") {
+		t.Fatalf("the policy must remain active: %v", p.resolvedRules)
+	}
+}
+
+// N2: Mihomo's regexp2 engine makes `$` match before a trailing newline, so
+// the subset filter must use `\z`. A proxy named "Finland\n" must not be
+// pulled in by an exact "Finland" filter, and prefixes must not match.
+func TestSubsetFilterUsesTextEndAnchor(t *testing.T) {
+	filter, err := subsetFilter([]string{"Finland"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re := regexp2.MustCompile(filter, regexp2.None)
+	for _, tc := range []struct {
+		name  string
+		match bool
+	}{
+		{"Finland", true},
+		{"Finland\n", false},
+		{"Finland2", false},
+		{"xFinland", false},
+	} {
+		got, err := re.MatchString(tc.name)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.name, err)
+		}
+		if got != tc.match {
+			t.Fatalf("filter %q on %q = %v, want %v", filter, tc.name, got, tc.match)
+		}
+	}
+}
+
+// The rule-provider class still checks its own local namespace: an imported
+// rule-provider may not duplicate a local rule-provider name.
+func TestLocalRuleProviderNameCollisionRejected(t *testing.T) {
+	env := mustEnv(t, shapeABase+`
+rule-providers:
+  "SUB1 ads":
+    type: http
+    behavior: domain
+    url: https://example.com/local.yaml
+`)
+	doc := "rules:\n  - RULE-SET,ads,REJECT\n  - MATCH,DIRECT\nrule-providers:\n  ads:\n    behavior: domain\n    url: https://example.com/ads.yaml\n"
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil {
+		t.Fatal("an imported rule-provider duplicating a local rule-provider must be rejected")
+	}
+}
+
+// The same collision rule covers local proxy names, not only local groups.
+func TestServerLocalProxyNameCollisionRejected(t *testing.T) {
+	env := mustEnv(t, shapeABase+`
+proxies:
+  - {name: LOCAL-PROXY, type: vless, server: 127.0.0.1, port: 443}
+`)
+	doc := "proxies:\n  - {name: LOCAL-PROXY, type: vless}\nrules:\n  - DOMAIN,one.test,LOCAL-PROXY\n"
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "name collision with local template group") {
+		t.Fatalf("a subscription server colliding with a local proxy must reject the policy, got %v", err)
 	}
 }

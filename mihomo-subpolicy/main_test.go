@@ -641,9 +641,21 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	mustPlan := func(pred func(retentionPlan) bool, label string) retentionPlan {
+		t.Helper()
+		plan, ok := loadRetentionPlan(out)
+		if !ok {
+			t.Fatalf("%s: no deferred retention plan", label)
+		}
+		if !pred(plan) {
+			t.Fatalf("%s: unexpected plan content=%v purge=%v", label, plan.content, plan.purge)
+		}
+		return plan
+	}
+
 	goodA := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
 	writeCache(t, cache, goodA)
-	// first-ever candidate rejected: fallback, no retention at all
+	// first-ever candidate rejected: fallback, no plan, no retention
 	if code := runBuildFixture(t, dir, tplPath, out, reject); code == 0 {
 		t.Fatal("rejected first candidate must exit nonzero")
 	}
@@ -651,17 +663,28 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 	if _, ok := retainedLastGood(out, "SUB1"); ok {
 		t.Fatal("a rejected first candidate must not retain anything")
 	}
+	if _, ok := loadRetentionPlan(out); ok {
+		t.Fatal("a rejected first candidate must not leave a deferred plan")
+	}
 	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
 		t.Fatalf("healthy build must succeed, got %d", code)
 	}
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
-		t.Fatal("a validated policy must retain its content")
+	if _, ok := retainedLastGood(out, "SUB1"); ok {
+		t.Fatal("build must not advance last-good before controller activation")
 	}
+	planA := mustPlan(func(p retentionPlan) bool {
+		return string(p.content["SUB1"]) == goodA && len(p.purge) == 0
+	}, "A")
 	if validated := fileBytes(t, witness); !strings.Contains(validated, "MATCH,ROUTING") || !strings.Contains(validated, "sub-rules:") {
 		t.Fatalf("the validated candidate must be the composed dispatcher config:\n%s", validated)
 	}
+	planA.commit()
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+		t.Fatal("committing the validated plan must write A")
+	}
 
 	// a fresh mapping whose composed config is rejected must not replace A
+	// and must clear the candidate plan
 	goodB := "rules:\n  - DOMAIN,b.test,REJECT\n  - MATCH,DIRECT\n"
 	writeCache(t, cache, goodB)
 	if code := runBuildFixture(t, dir, tplPath, out, reject); code == 0 {
@@ -671,22 +694,39 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
 		t.Fatalf("a rejected candidate must not replace the previous last-good content, got %q", got)
 	}
+	if _, ok := loadRetentionPlan(out); ok {
+		t.Fatal("a rejected candidate must not leave a deferred plan")
+	}
 
-	// a later accepted B replaces A only after validation
+	// a later accepted B replaces A only after the plan is committed
 	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
 		t.Fatalf("accepted B must succeed, got %d", code)
 	}
+	planB := mustPlan(func(p retentionPlan) bool {
+		return string(p.content["SUB1"]) == goodB
+	}, "B")
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+		t.Fatal("B must remain deferred until activation evidence")
+	}
+	planB.commit()
 	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodB {
-		t.Fatal("the validated B content must become the new last-good content")
+		t.Fatal("the validated B content must become the new last-good content after commit")
 	}
 
-	// a successful fetch without rules purges retention immediately
+	// a successful fetch without rules defers the purge in the boot plan
 	writeCache(t, cache, "proxies:\n  - {name: Finland, type: vless}\n")
 	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
 		t.Fatalf("rules removal must build cleanly, got %d", code)
 	}
+	planPurge := mustPlan(func(p retentionPlan) bool {
+		return len(p.content) == 0 && len(p.purge) == 1 && p.purge[0] == "SUB1"
+	}, "removal")
+	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodB {
+		t.Fatal("rules removal must not purge before activation evidence")
+	}
+	planPurge.commit()
 	if _, ok := retainedLastGood(out, "SUB1"); ok {
-		t.Fatal("confirmed rules removal must purge the retained content")
+		t.Fatal("committing the removal plan must purge the retained content")
 	}
 
 	// after the removal a fresh import error must keep nothing (no resurrection)
@@ -987,5 +1027,156 @@ func TestWatcherValidationRejectionKeepsRetention(t *testing.T) {
 	}
 	if _, err := os.Stat(cfgPath + ".subpolicy-tmp"); err == nil {
 		t.Fatal("rejected candidate file must be removed")
+	}
+}
+
+// The watcher may start before the core. A deferred boot plan must not be
+// committed (and the generated==current path must not settle) until the local
+// controller API actually answers.
+func TestWatchCommitsBootPlanOnlyAfterAPISuccess(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	outDir := filepath.Join(dir, ".subpolicy")
+	accept := filepath.Join(dir, "accept-mihomo")
+	if err := os.WriteFile(accept, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := "rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"
+	writeCache(t, cache, good)
+	if code := runBuildFixture(t, dir, tplPath, outDir, accept); code != 0 {
+		t.Fatalf("healthy build: %d", code)
+	}
+	if _, ok := loadRetentionPlan(outDir); !ok {
+		t.Fatal("build must persist the deferred plan")
+	}
+	if _, ok := retainedLastGood(outDir, "SUB1"); ok {
+		t.Fatal("build must not commit last-good")
+	}
+	cfgPath := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfgPath, []byte("placeholder: previous\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var apiUp bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/version" {
+			http.NotFound(w, req)
+			return
+		}
+		if !apiUp {
+			http.Error(w, "controller starting", http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+
+	opts := newOptions()
+	opts.workdir = dir
+	opts.configName = "config.yaml"
+	opts.outDir = outDir
+	opts.template = tplPath
+	opts.noValidate = true
+	opts.noApply = true
+	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
+
+	if err := r.cycle(); err != nil {
+		t.Fatalf("API-down cycle must be a quiet wait: %v", err)
+	}
+	if _, ok := retainedLastGood(outDir, "SUB1"); ok {
+		t.Fatal("last-good must not advance before the API answers")
+	}
+	if _, ok := loadRetentionPlan(outDir); !ok {
+		t.Fatal("the plan must survive an API-down cycle")
+	}
+
+	apiUp = true
+	if err := r.cycle(); err != nil {
+		t.Fatalf("API-up cycle: %v", err)
+	}
+	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != good {
+		t.Fatal("the boot plan must commit on the first successful API read")
+	}
+	if _, ok := loadRetentionPlan(outDir); ok {
+		t.Fatal("a committed boot plan must be removed")
+	}
+}
+
+// N4: the initial template read must pair bytes with the stat identity they
+// were read under, retrying when a rewrite lands between the two stats.
+func TestReadTemplateStableRetriesMismatchedStat(t *testing.T) {
+	oldRead, oldStat := templateReadFile, templateStat
+	t.Cleanup(func() { templateReadFile, templateStat = oldRead, oldStat })
+
+	reads, stats := 0, 0
+	templateReadFile = func(string) ([]byte, error) {
+		reads++
+		return []byte("stable-content"), nil
+	}
+	templateStat = func(string) fileKey {
+		stats++
+		if stats == 1 {
+			return fileKey{size: 1}
+		}
+		return fileKey{size: 2}
+	}
+	buf, key, err := readTemplateStable("template.yaml")
+	if err != nil {
+		t.Fatalf("second stable attempt must succeed: %v", err)
+	}
+	if string(buf) != "stable-content" || key.size != 2 {
+		t.Fatalf("unexpected pairing: %q %+v", buf, key)
+	}
+	if reads != 2 || stats != 4 {
+		t.Fatalf("expected one retry, reads=%d stats=%d", reads, stats)
+	}
+
+	// persistent churn surfaces as an error instead of a stale pairing
+	stats = 0
+	templateStat = func(string) fileKey {
+		stats++
+		return fileKey{size: int64(stats%2 + 1)}
+	}
+	if _, _, err := readTemplateStable("template.yaml"); err == nil ||
+		!strings.Contains(err.Error(), "kept changing") {
+		t.Fatalf("persistent churn must fail clearly, got %v", err)
+	}
+}
+
+// The generated==current shortcut must not settle or advance retention while
+// the watcher has no activation evidence yet.
+func TestEqualConfigWaitsForActivation(t *testing.T) {
+	r, dir, tplBytes := newGateRegenerator(t)
+	providers, env, err := shapeAState(tplBytes)
+	if err != nil {
+		t.Fatalf("shape A: %v", err)
+	}
+	frag, _ := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
+	generated, err := r.generate(tplBytes, frag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(r.opts.configPath(), generated, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := retentionPlan{stateDir: r.opts.outDir, content: map[string][]byte{"SUB1": []byte("candidate")}}
+	snap := r.regenSnapshot(providers)
+
+	if err := r.applyFragment(tplBytes, generated, snap, frag, plan); err != nil {
+		t.Fatalf("pre-activation equal config: %v", err)
+	}
+	if _, ok := retainedLastGood(r.opts.outDir, "SUB1"); ok {
+		t.Fatal("equal generated==current must not commit retention before activation")
+	}
+	if r.regenSettled {
+		t.Fatal("equal generated==current must not settle before activation")
+	}
+
+	r.activated = true
+	if err := r.applyFragment(tplBytes, generated, snap, frag, plan); err != nil {
+		t.Fatalf("post-activation equal config: %v", err)
+	}
+	if got, ok := retainedLastGood(r.opts.outDir, "SUB1"); !ok || string(got) != "candidate" {
+		t.Fatal("post-activation equal config must renew retention")
 	}
 }

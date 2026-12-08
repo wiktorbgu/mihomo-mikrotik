@@ -908,12 +908,44 @@ fi
 
 # The helper already validated its composed candidate, but envsubst is the
 # final writer: validate the exact file Mihomo is about to exec. Master and
-# disabled paths (IMPORT_RULES off) are untouched.
+# disabled paths (IMPORT_RULES off) are untouched. The check is bounded so a
+# wedged mihomo -t cannot block container startup forever.
+SUBPOLICY_VALIDATE_TIMEOUT=60
+subpolicy_mihomo_test() {
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$SUBPOLICY_VALIDATE_TIMEOUT" mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG"
+    return $?
+  fi
+  # portable fallback: bounded wait + kill when timeout(1) is absent
+  mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG" &
+  _subpolicy_pid=$!
+  _subpolicy_waited=0
+  while kill -0 "$_subpolicy_pid" 2>/dev/null; do
+    if [ "$_subpolicy_waited" -ge "$SUBPOLICY_VALIDATE_TIMEOUT" ]; then
+      kill -9 "$_subpolicy_pid" 2>/dev/null
+      wait "$_subpolicy_pid" 2>/dev/null
+      return 124
+    fi
+    sleep 1
+    _subpolicy_waited=$((_subpolicy_waited + 1))
+  done
+  wait "$_subpolicy_pid"
+}
+
 if [ "${SUBPOLICY_BOOT_VALIDATE:-0}" = "1" ]; then
-  if mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG"; then
+  SUBPOLICY_VALIDATE_RC=0
+  subpolicy_mihomo_test || SUBPOLICY_VALIDATE_RC=$?
+  if [ "$SUBPOLICY_VALIDATE_RC" -eq 0 ]; then
     rm -f "$SUBPOLICY_PREV_CONFIG"
   else
+    case "$SUBPOLICY_VALIDATE_RC" in
+      124|137) log "subpolicy: 'mihomo -t' timed out after ${SUBPOLICY_VALIDATE_TIMEOUT}s" ;;
+    esac
     log "subpolicy: generated config rejected by 'mihomo -t'; refusing to start an invalid config"
+    # The deferred retention plan belongs to the rejected candidate: discard
+    # it so the previous last-good content stays authoritative.
+    rm -f "$WORKDIR/.subpolicy/retention-plan.json" 2>/dev/null
+    log "subpolicy: discarded the deferred retention plan of the rejected config"
     if [ -n "$SUBPOLICY_PREV_CONFIG" ] && [ -f "$SUBPOLICY_PREV_CONFIG" ]; then
       if mv -f "$SUBPOLICY_PREV_CONFIG" "$WORKDIR/$CONFIG"; then
         log "subpolicy: previous config restored after the validation failure"

@@ -125,7 +125,7 @@ func runBuild(args []string) int {
 		return opts.degradedFallback(fmt.Sprintf("template state: %v", err))
 	}
 	caches := readCaches(opts.workdir, providers)
-	frag, plan := buildFragment(env, providers, caches, opts.outDir)
+	frag, plan := buildBootFragment(env, providers, caches, opts.outDir)
 	for _, n := range frag.notes {
 		logf("%s", n)
 	}
@@ -139,9 +139,13 @@ func runBuild(args []string) int {
 	if err := writeFragmentFiles(opts.outDir, frag); err != nil {
 		return opts.degradedFallback(err.Error())
 	}
-	// Retention is committed only after the composed config passed validation
-	// and the fragments were written (the boot activation handoff succeeded).
-	plan.commit()
+	// Persist the retention plan; it is committed by the watcher only after
+	// the entrypoint's final validation passed and the core answers the local
+	// API (actual activation evidence).
+	if err := plan.save(); err != nil {
+		logf("cannot persist the deferred retention plan: %v", err)
+		clearRetentionPlan(opts.outDir) // never let a stale plan commit
+	}
 	if len(frag.active) > 0 {
 		logf("boot: subscription policies active: %s", strings.Join(frag.active, ","))
 	}
@@ -206,6 +210,9 @@ func writeFragmentFiles(outDir string, frag fragment) error {
 // set instead of a rules-free (routing falls through to DIRECT) config. The
 // failure stays loud: nonzero exit plus the logged cause.
 func (o *options) degradedFallback(cause string) int {
+	// A degraded boot must never advance retention: discard any plan from this
+	// attempt and leave the previous last-good content untouched.
+	clearRetentionPlan(o.outDir)
 	fb := fragment{block: emitDefaultBlock()}
 	if err := os.MkdirAll(o.outDir, 0o755); err == nil {
 		if werr := writeFragmentFiles(o.outDir, fb); werr == nil {
@@ -263,7 +270,7 @@ func runWatch(args []string) int {
 		logf("watch needs -template or $TEMPLATE_FILE")
 		return 2
 	}
-	tplBytes, err := os.ReadFile(opts.template)
+	tplBytes, tplKey, err := readTemplateStable(opts.template)
 	if err != nil {
 		logf("template %s not readable: %v", opts.template, err)
 		return 1
@@ -278,7 +285,7 @@ func runWatch(args []string) int {
 		opts:       opts,
 		warnedFile: map[string]bool{},
 		tplBytes:   tplBytes,
-		tplKey:     statKey(opts.template),
+		tplKey:     tplKey,
 	}
 	for !r.stopped {
 		if err := r.cycle(); err != nil {
@@ -314,12 +321,20 @@ type regenerator struct {
 	tplBytes         []byte             // current template content (re-read on stat change)
 	tplKey           fileKey            // stat identity matching tplBytes
 	stopped          bool               // markers vanished from the template: stop managing
+	activated        bool               // controller API answered: the core runs the validated config
+	activationNote   string             // last "API not ready" note logged (dedupe)
 }
 
 // cycle regenerates, validates and (when changed) activates the config once,
 // then runs the ROUTING selection controller against the (possibly updated)
 // active config. Regen and selection failures are reported independently.
 func (r *regenerator) cycle() error {
+	// The watcher starts before exec mihomo. Do not touch config/retention
+	// until the local controller API proves the core is actually running the
+	// validated boot config; commit the deferred boot retention plan then.
+	if !r.ensureActivated() {
+		return nil
+	}
 	regenErr := r.regenCycle()
 	if r.stopped {
 		return regenErr // the template no longer opts into subpolicy management
@@ -335,6 +350,60 @@ func (r *regenerator) cycle() error {
 	}
 }
 
+// ensureActivated treats a successful local controller API read as activation
+// evidence: only then may the deferred boot retention plan be committed.
+// Before that, cycles are skipped so neither the generated==current settle nor
+// a config change can advance retention ahead of a running core.
+func (r *regenerator) ensureActivated() bool {
+	if r.activated {
+		return true
+	}
+	if _, err := r.apiGet("/version"); err != nil {
+		note := fmt.Sprintf("selector: controller API not ready (%v); deferred retention not applied", err)
+		if note != r.activationNote {
+			logf("%s", note)
+			r.activationNote = note
+		}
+		return false
+	}
+	r.activated = true
+	r.activationNote = ""
+	if plan, ok := loadRetentionPlan(r.opts.outDir); ok {
+		plan.commit()
+		clearRetentionPlan(r.opts.outDir)
+		logf("retention: committed the deferred boot plan after the controller API became available")
+	}
+	return true
+}
+
+// templateReadFile/templateStat are seams for the stat-before/stat-after
+// consistency check in readTemplateStable.
+var (
+	templateReadFile = os.ReadFile
+	templateStat     = statKey
+)
+
+// readTemplateStable reads a template together with the stat identity it
+// actually corresponds to. A change between the two stats means the bytes may
+// be mixed with a newer/older key, so the read is retried. This closes the
+// startup race where runWatch read bytes first and computed the key after a
+// concurrent template rewrite.
+func readTemplateStable(path string) ([]byte, fileKey, error) {
+	const attempts = 5
+	for i := 0; i < attempts; i++ {
+		before := templateStat(path)
+		buf, err := templateReadFile(path)
+		if err != nil {
+			return nil, fileKey{}, err
+		}
+		after := templateStat(path)
+		if before == after {
+			return buf, after, nil
+		}
+	}
+	return nil, fileKey{}, fmt.Errorf("template %s kept changing while being read", path)
+}
+
 // loadTemplate returns the template bytes matching the current stat identity.
 // A changed template is re-read before any fragment is built, so a content
 // change is picked up on the next full cycle instead of staying stale. If the
@@ -345,7 +414,7 @@ func (r *regenerator) loadTemplate() ([]byte, bool, error) {
 	if r.tplBytes != nil && r.tplKey == key {
 		return r.tplBytes, true, nil
 	}
-	buf, err := os.ReadFile(r.opts.template)
+	buf, key, err := readTemplateStable(r.opts.template)
 	if err != nil {
 		return nil, false, fmt.Errorf("template %s not readable: %w", r.opts.template, err)
 	}
@@ -441,8 +510,14 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 
 	if bytes.Equal(generated, current) {
 		_ = os.Remove(tmpPath)
-		// The active file already carries exactly these bytes; its activation
-		// happened successfully before, so it is safe to renew retention.
+		if !r.activated {
+			// The watcher may still be ahead of the core. Do not settle and do
+			// not renew retention; the next cycle after the API answers will
+			// rebuild and commit.
+			return nil
+		}
+		// The active file already carries exactly these bytes and the core is
+		// known to be running (API answered), so it is safe to renew retention.
 		plan.commit()
 		return r.settleRegen(snap)
 	}
@@ -480,6 +555,8 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 		return fmt.Errorf("activate config file: %w (runtime rolled back to the previous config)", err)
 	}
 	logf("config reloaded: %s", reloadSummary(frag))
+	// A successful PUT is direct activation evidence: the running core parsed
+	// and applied this exact staged config.
 	plan.commit()
 	return r.settleRegen(snap)
 }

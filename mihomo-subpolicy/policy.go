@@ -67,6 +67,12 @@ var groupKeptFields = []string{
 // rpKeptFields are rule-provider options copied verbatim into the import.
 var rpKeptFields = []string{"format", "interval", "proxy", "size-limit", "header"}
 
+// allowedRuleProviderBehaviors is the closed set Mihomo accepts. A
+// subscription-controlled value must never be concatenated into YAML.
+var allowedRuleProviderBehaviors = map[string]bool{
+	"domain": true, "ipcidr": true, "classical": true,
+}
+
 // --------------------------------------------------------------------------
 // YAML models
 // --------------------------------------------------------------------------
@@ -75,6 +81,7 @@ type baseConfig struct {
 	ProxyProviders map[string]map[string]any `yaml:"proxy-providers"`
 	ProxyGroups    []map[string]any          `yaml:"proxy-groups"`
 	Proxies        []map[string]any          `yaml:"proxies"`
+	RuleProviders  map[string]map[string]any `yaml:"rule-providers"`
 }
 
 // httpProvider is a subscription-shaped provider from the generated config.
@@ -86,14 +93,16 @@ type httpProvider struct {
 
 // envInfo is the name universe imported policies must fit into.
 type envInfo struct {
-	localNames    map[string]bool // existing proxy/group names of the config
-	providerNames map[string]bool
+	localNames             map[string]bool // existing proxy/group names of the config
+	providerNames          map[string]bool
+	localRuleProviderNames map[string]bool // existing rule-provider names of the config
 }
 
 func defaultEnvInfo() *envInfo {
 	env := &envInfo{
-		localNames:    map[string]bool{},
-		providerNames: map[string]bool{},
+		localNames:             map[string]bool{},
+		providerNames:          map[string]bool{},
+		localRuleProviderNames: map[string]bool{},
 	}
 	for _, name := range templateGroups {
 		env.localNames[name] = true
@@ -119,6 +128,9 @@ func loadEnvInfo(buf []byte) (*envInfo, error) {
 	}
 	for name := range cfg.ProxyProviders {
 		env.providerNames[name] = true
+	}
+	for name := range cfg.RuleProviders {
+		env.localRuleProviderNames[name] = true
 	}
 	return env, nil
 }
@@ -228,32 +240,53 @@ type policy struct {
 	hasRuleProviderRules bool
 }
 
-// extractor maps imported names into the existing config namespace. All new
-// names share one taken-names set so the generated config never gets
-// duplicate names.
+// extractor maps imported names into the existing config namespace.
+// Proxy-group names and rule-provider names are separate YAML namespaces in
+// Mihomo: a proxy-group and a rule-provider may share a name, while duplicate
+// names inside either class are rejected. Local proxy/group names belong to
+// the proxy-group class; local rule-provider names belong to the
+// rule-provider class.
 type extractor struct {
-	env          *envInfo
-	takenNames   map[string]bool
-	serverGroups map[string]string // provider\x00server -> deterministic filtered group name
+	env                    *envInfo
+	takenGroupNames        map[string]bool
+	takenRuleProviderNames map[string]bool
+	serverGroups           map[string]string // provider\x00server -> deterministic filtered group name
 }
 
 func newExtractor(env *envInfo) *extractor {
-	taken := map[string]bool{
+	groups := map[string]bool{
 		routingGroupName: true,
 		localRematchName: true,
 		localSubRuleKey:  true,
 	}
 	for name := range env.localNames {
-		taken[name] = true
+		groups[name] = true
 	}
-	return &extractor{env: env, takenNames: taken, serverGroups: map[string]string{}}
+	rps := map[string]bool{}
+	for name := range env.localRuleProviderNames {
+		rps[name] = true
+	}
+	return &extractor{
+		env:                    env,
+		takenGroupNames:        groups,
+		takenRuleProviderNames: rps,
+		serverGroups:           map[string]string{},
+	}
 }
 
-func (e *extractor) takeName(name string) error {
-	if e.takenNames[name] {
+func (e *extractor) takeGroupName(name string) error {
+	if e.takenGroupNames[name] {
 		return fmt.Errorf("name %q already in use", name)
 	}
-	e.takenNames[name] = true
+	e.takenGroupNames[name] = true
+	return nil
+}
+
+func (e *extractor) takeRuleProviderName(name string) error {
+	if e.takenRuleProviderNames[name] {
+		return fmt.Errorf("rule-provider name %q already in use", name)
+	}
+	e.takenRuleProviderNames[name] = true
 	return nil
 }
 
@@ -277,7 +310,9 @@ func subsetFilter(names []string) (string, error) {
 		}
 		quoted = append(quoted, regexp.QuoteMeta(name))
 	}
-	return "^(?:" + strings.Join(quoted, "|") + ")$", nil
+	// \z (not $) is required: regexp2's $ also matches before a trailing
+	// newline, which would let a "Name\n" proxy be included by "Name".
+	return "^(?:" + strings.Join(quoted, "|") + ")\\z", nil
 }
 
 // providerFilterFields are group options that would further narrow the
@@ -305,10 +340,10 @@ func (e *extractor) serverGroup(p *policy, server string) (string, error) {
 	}
 	base := p.provider + " " + server
 	name := base
-	for i := 2; e.takenNames[name]; i++ {
+	for i := 2; e.takenGroupNames[name]; i++ {
 		name = fmt.Sprintf("%s %d", base, i)
 	}
-	if err := e.takeName(name); err != nil {
+	if err := e.takeGroupName(name); err != nil {
 		return "", err
 	}
 	filter, err := subsetFilter([]string{server})
@@ -327,6 +362,24 @@ func (e *extractor) serverGroup(p *policy, server string) (string, error) {
 	return name, nil
 }
 
+// localCollisionKind reports how the subscription defines a name that also
+// exists in the local config ("" when it does not): a subscription group or a
+// subscription server/proxy. Both would otherwise bind silently to the local
+// name through env.localNames precedence.
+func (p *policy) localCollisionKind(name string) string {
+	if _, ok := p.sub.groups[name]; ok {
+		return "group"
+	}
+	if p.sub.proxyNames[name] {
+		return "server"
+	}
+	return ""
+}
+
+func localNameCollision(kind, name, provider string) error {
+	return fmt.Errorf("name collision with local template group: subscription %s defines %s %q, which also exists in the local config", provider, kind, name)
+}
+
 // mapTarget resolves an imported rule target against the config namespaces.
 func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 	t := strings.TrimSpace(target)
@@ -337,11 +390,11 @@ func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 		return t, nil
 	}
 	if e.env.localNames[t] {
-		if _, defined := p.sub.groups[t]; defined {
-			// The name exists in both namespaces. Binding to the local group
+		if kind := p.localCollisionKind(t); kind != "" {
+			// The name exists in both namespaces. Binding to the local name
 			// would silently change the subscription's routing intent, so the
 			// policy is rejected instead.
-			return "", fmt.Errorf("name collision with local template group: target %q is defined both by subscription %s and the local config", t, p.provider)
+			return "", localNameCollision(kind, t, p.provider)
 		}
 		// local template group (SELECTOR/AUTO/...) or locally defined proxy
 		return t, nil
@@ -450,7 +503,7 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 		}
 	}
 	p.visitedGroups[origName] = true
-	if err := e.takeName(ns); err != nil {
+	if err := e.takeGroupName(ns); err != nil {
 		return err
 	}
 
@@ -466,8 +519,8 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 		case builtinTargets[item]:
 			kept = append(kept, item)
 		case e.env.localNames[item]:
-			if _, defined := p.sub.groups[item]; defined {
-				return fmt.Errorf("group %q: name collision with local template group: %q is defined both by subscription %s and the local config", origName, item, p.provider)
+			if kind := p.localCollisionKind(item); kind != "" {
+				return fmt.Errorf("group %q: %w", origName, localNameCollision(kind, item, p.provider))
 			}
 			kept = append(kept, item)
 		default:
@@ -535,7 +588,7 @@ func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
 		return "", fmt.Errorf("rule-provider %q not found in subscription %s", name, p.provider)
 	}
 	ns := p.provider + " " + name
-	if err := e.takeName(ns); err != nil {
+	if err := e.takeRuleProviderName(ns); err != nil {
 		return "", err
 	}
 
@@ -553,6 +606,9 @@ func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
 	behavior, _ := def["behavior"].(string)
 	if behavior == "" {
 		return "", fmt.Errorf("rule-provider %q misses behavior", name)
+	}
+	if !allowedRuleProviderBehaviors[behavior] {
+		return "", fmt.Errorf("rule-provider %q has unsupported behavior %q (allowed: domain, ipcidr, classical)", name, behavior)
 	}
 	url, _ := def["url"].(string)
 	if url == "" {
@@ -582,11 +638,16 @@ func (e *extractor) importRuleProvider(p *policy, name string) (string, error) {
 	entry := []string{
 		"  " + yamlString(ns) + ":",
 		"    type: " + typ,
-		"    behavior: " + behavior,
+		"    behavior: " + yamlString(behavior),
 	}
 	for _, field := range rpKeptFields {
 		v, ok := def[field]
 		if !ok || v == nil {
+			continue
+		}
+		// Optional string fields authored as empty are equivalent to absent
+		// (notably proxy: ""); false and 0 stay explicitly rendered.
+		if s, isString := v.(string); isString && s == "" {
 			continue
 		}
 		if field == "proxy" {

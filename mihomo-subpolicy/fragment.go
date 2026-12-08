@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,18 +22,103 @@ func (f fragment) digest() string {
 	return shortHash(f.block + "\x00" + f.groups)
 }
 
-// retentionPlan describes the last-good writes that may only be committed
-// after the composed config passed validation and activation succeeded.
-// Confirmed removals (a successful fetch without rules) are purged directly in
-// extractPolicies: they are facts of the fetched content, not derived policy,
-// so a later import error must not resurrect them.
+// retentionPlanFile is the on-disk form of a boot retention plan. It is
+// written by `subpolicy build` and consumed by the watcher only after the
+// local controller API answers, i.e. after the core is actually running the
+// validated config. Bytes are JSON base64, so subscription content may be
+// arbitrary YAML.
+// Keep the file name in sync with entrypoint.sh (final-validation rejection).
+const retentionPlanFile = "retention-plan.json"
+
+// retentionPlan describes the last-good writes and confirmed removals that
+// may only be committed after validation and activation evidence. In watch
+// mode removals are still purged immediately (previous behavior); build mode
+// defers both content and purges to the boot plan.
 type retentionPlan struct {
 	stateDir string
 	content  map[string][]byte
+	purge    []string
 }
 
-// commit writes the plan atomically per provider. It is a no-op for a plan
-// without a state dir (tests) or without mapped providers.
+type retentionPlanDisk struct {
+	Content map[string][]byte `json:"content,omitempty"`
+	Purge   []string          `json:"purge,omitempty"`
+}
+
+// empty reports whether the plan would change nothing.
+func (plan retentionPlan) empty() bool {
+	return len(plan.content) == 0 && len(plan.purge) == 0
+}
+
+// save persists the plan without applying it. An empty plan removes any stale
+// plan from a previous boot. The write is atomic.
+func (plan retentionPlan) save() error {
+	if plan.stateDir == "" {
+		return nil
+	}
+	path := filepath.Join(plan.stateDir, retentionPlanFile)
+	if plan.empty() {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(plan.stateDir, 0o755); err != nil {
+		return err
+	}
+	buf, err := json.Marshal(retentionPlanDisk{Content: plan.content, Purge: plan.purge})
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// loadRetentionPlan reads a persisted boot plan.
+func loadRetentionPlan(stateDir string) (retentionPlan, bool) {
+	if stateDir == "" {
+		return retentionPlan{}, false
+	}
+	buf, err := os.ReadFile(filepath.Join(stateDir, retentionPlanFile))
+	if err != nil {
+		return retentionPlan{}, false
+	}
+	var disk retentionPlanDisk
+	if err := json.Unmarshal(buf, &disk); err != nil {
+		logf("cannot parse %s: %v", filepath.Join(stateDir, retentionPlanFile), err)
+		return retentionPlan{}, false
+	}
+	plan := retentionPlan{stateDir: stateDir, content: disk.Content, purge: disk.Purge}
+	if plan.content == nil {
+		plan.content = map[string][]byte{}
+	}
+	if plan.empty() {
+		return retentionPlan{}, false
+	}
+	return plan, true
+}
+
+// clearRetentionPlan removes a persisted plan without applying it (boot
+// failure or final-validation rejection).
+func clearRetentionPlan(stateDir string) {
+	if stateDir == "" {
+		return
+	}
+	path := filepath.Join(stateDir, retentionPlanFile)
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		logf("cannot remove %s: %v", path, err)
+	}
+}
+
+// commit writes the plan atomically per provider, then applies confirmed
+// purges. It is a no-op for a plan without a state dir (tests).
 func (plan retentionPlan) commit() {
 	if plan.stateDir == "" {
 		return
@@ -45,19 +131,39 @@ func (plan retentionPlan) commit() {
 	for _, name := range names {
 		retainLastGood(plan.stateDir, name, plan.content[name])
 	}
+	purges := append([]string(nil), plan.purge...)
+	sort.Strings(purges)
+	for _, name := range purges {
+		purgeLastGood(plan.stateDir, name)
+	}
 }
 
-// buildFragment renders both placeholders for the current cache state.
+// buildFragment renders both placeholders for the current cache state in
+// watch mode: confirmed removals are purged immediately (previous behavior)
+// and mapped content is returned in a plan that commits only after
+// validation + activation.
+func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) (fragment, retentionPlan) {
+	return buildFragmentMode(env, providers, caches, stateDir, false)
+}
+
+// buildBootFragment is buildFragment for `subpolicy build`: neither content
+// nor removals are committed; the plan is persisted for the watcher to apply
+// once the controller API proves the booted core is running the validated
+// config.
+func buildBootFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) (fragment, retentionPlan) {
+	return buildFragmentMode(env, providers, caches, stateDir, true)
+}
+
+// buildFragmentMode renders both placeholders for the current cache state.
 // Without any active policy the block stays the exact template rules block
 // (Shape A parity with the previous container behavior).
 // stateDir (the $WORKDIR/.subpolicy state directory, "" disables retention)
 // holds the last successfully mapped content per provider: fresh content
 // that cannot be parsed/mapped falls back to it so a rules-import error
-// keeps the subscription's last working policy. The returned retention plan
-// must only be committed after validation + activation succeeded.
-func buildFragment(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) (fragment, retentionPlan) {
+// keeps the subscription's last working policy.
+func buildFragmentMode(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string, deferPurge bool) (fragment, retentionPlan) {
 	var fb fragment
-	policies, notes, plan := extractPolicies(env, providers, caches, stateDir)
+	policies, notes, plan := extractPolicies(env, providers, caches, stateDir, deferPurge)
 	fb.notes = notes
 
 	if len(policies) == 0 {
@@ -112,7 +218,7 @@ func mapContent(env *envInfo, pv httpProvider, content []byte) (*policy, error) 
 // fails to parse or map falls back to the retained last successfully mapped
 // content so the subscription's working policy survives the error; without
 // any retained content the provider contributes nothing (as before).
-func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string) ([]*policy, []string, retentionPlan) {
+func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][]byte, stateDir string, deferPurge bool) ([]*policy, []string, retentionPlan) {
 	var policies []*policy
 	var notes []string
 	plan := retentionPlan{stateDir: stateDir, content: map[string][]byte{}}
@@ -124,7 +230,10 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 		}
 		sub, perr := readCache(content)
 		if perr == nil && !sub.hasRules {
-			purgeLastGood(stateDir, pv.name)
+			plan.purge = append(plan.purge, pv.name)
+			if !deferPurge {
+				purgeLastGood(stateDir, pv.name)
+			}
 			notes = append(notes, "provider "+pv.name+" carries no rules")
 			continue
 		}
