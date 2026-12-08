@@ -1232,9 +1232,12 @@ func TestRetentionIsBoundToProviderURL(t *testing.T) {
 	if _, ok := retainedLastGood(state, "SUB1", pvB.url); ok {
 		t.Fatal("URL B has no retention")
 	}
-	matches, _ := filepath.Glob(filepath.Join(state, lastGoodDirName, "SUB1-*.yaml"))
+	matches, _ := filepath.Glob(filepath.Join(state, lastGoodDirName, providerKey("SUB1")+"-*.yaml"))
 	if len(matches) != 0 {
 		t.Fatalf("no stale last-good variants may remain: %v", matches)
+	}
+	if _, err := os.Stat(filepath.Join(state, lastGoodDirName, providerKey("SUB1")+"-"+providerURLHash(pvA.url)+".yaml")); !os.IsNotExist(err) {
+		t.Fatalf("exact stale URL A filename still exists: %v", err)
 	}
 }
 
@@ -1287,17 +1290,13 @@ func TestGroupEmptyFallbackRendered(t *testing.T) {
 // local template proxies pass; subscription servers/groups, local groups and
 // unknown names reject only the offending policy.
 func TestEmptyFallbackValidation(t *testing.T) {
-	env := mustEnv(t, shapeABase+`
-proxies:
-  - {name: LOCAL-ONE, type: vless, server: 127.0.0.1, port: 443}
-`)
+	env := mustEnv(t, shapeABase)
 	cases := []struct {
 		name    string
 		doc     string
 		wantErr string
 	}{
 		{"builtin", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: COMPATIBLE}\nrules:\n  - MATCH,PROXY\n", ""},
-		{"local proxy", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: LOCAL-ONE}\nrules:\n  - MATCH,PROXY\n", ""},
 		{"server", "proxies:\n  - {name: A, type: vless}\nproxy-groups:\n  - {name: PROXY, type: fallback, proxies: [A], empty-fallback: A}\nrules:\n  - MATCH,PROXY\n", "subscription-defined server"},
 		{"local group", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: SELECTOR}\nrules:\n  - MATCH,PROXY\n", "local template group"},
 		{"subscription group", "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT]}\n  - {name: PROXY, type: fallback, proxies: [G], empty-fallback: G}\nrules:\n  - MATCH,PROXY\n", "subscription-defined group"},
@@ -1320,6 +1319,18 @@ proxies:
 				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
 			}
 		})
+	}
+
+	// A local template proxy is accepted by the empty-fallback validator.
+	// (Y5 separately rejects any active policy when the template has a local
+	// top-level proxies section, so this cannot be exercised end-to-end.)
+	localEnv := mustEnv(t, shapeABase+`
+proxies:
+  - {name: LOCAL-ONE, type: vless, server: 127.0.0.1, port: 443}
+`)
+	helperPolicy := &policy{sub: mustParseSub(t, "rules:\n  - MATCH,DIRECT\n")}
+	if err := newExtractor(localEnv).validateEmptyFallback(helperPolicy, "PROXY", "LOCAL-ONE"); err != nil {
+		t.Fatalf("local template proxy must be a valid empty-fallback: %v", err)
 	}
 }
 
@@ -1351,14 +1362,18 @@ func TestIncludeAllWeakTruthiness(t *testing.T) {
 	}{
 		{"int true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: 1}\nrules:\n  - MATCH,PROXY\n", "cannot be reproduced"},
 		{"int false", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: 0}\nrules:\n  - MATCH,PROXY\n", ""},
+		{"null false", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: null}\nrules:\n  - MATCH,PROXY\n", ""},
 		{"string true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: \"true\"}\nrules:\n  - MATCH,PROXY\n", "unsupported value type"},
 		{"providers int true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-providers: 2}\nrules:\n  - MATCH,PROXY\n", "cannot be reproduced"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
+			p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
 			if tc.err == "" {
 				if err != nil {
 					t.Fatalf("accepted case failed: %v", err)
+				}
+				if len(p.groups) != 1 || strings.Contains(p.groups[0], "use:") {
+					t.Fatalf("accepted include-all must not expand providers:\n%s", strings.Join(p.groups, "\n---\n"))
 				}
 				return
 			}
@@ -1438,6 +1453,20 @@ func TestServerTargetsRejectedWithProviderModifiers(t *testing.T) {
 	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
 		!strings.Contains(err.Error(), "name modifiers/filtering") {
 		t.Fatalf("filter must reject server targets, got %v", err)
+	}
+	env = inject("    override:\n      override-expr:\n        - '.name = \"P-\" + .name'")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "name modifiers/filtering") {
+		t.Fatalf("override-expr must reject server targets, got %v", err)
+	}
+	env = inject("    override:\n      proxy-name:\n        - pattern: \"^Finland$\"\n          target: P-Finland")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "name modifiers/filtering") {
+		t.Fatalf("proxy-name must reject server targets, got %v", err)
+	}
+	env = inject("    include-type: \"direct\"")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err != nil {
+		t.Fatalf("provider-level include-type is inert and must not reject: %v", err)
 	}
 	env = inject("    health-check:\n      enable: true\n      url: https://hc.example/x")
 	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err != nil {

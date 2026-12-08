@@ -192,9 +192,10 @@ func okCacheEntries(caches map[string][]byte) map[string]cacheEntry {
 // Without any active policy the block stays the exact template rules block
 // (Shape A parity with the previous container behavior).
 // stateDir (the $WORKDIR/.subpolicy state directory, "" disables retention)
-// holds the last successfully mapped content per provider: fresh content
-// that cannot be parsed/mapped falls back to it so a rules-import error
-// keeps the subscription's last working policy.
+// holds the last successfully mapped content per provider. Absent/empty/
+// IO-unreadable caches and parseable-but-unmappable fresh content may fall
+// back to it (with server-composition validation); present-but-unparseable
+// fresh content does not, because its server identities cannot be checked.
 func buildFragmentMode(env *envInfo, providers []httpProvider, caches map[string]cacheEntry, stateDir string, deferPurge bool) (fragment, retentionPlan) {
 	var fb fragment
 	policies, notes, plan := extractPolicies(env, providers, caches, stateDir, deferPurge)

@@ -1448,3 +1448,49 @@ func TestProviderPoolUsesHealthCheckURL(t *testing.T) {
 		t.Fatalf("missing Shape A URL must fall back to API testUrl: %+v", st)
 	}
 }
+
+// Y5: a template with its own top-level proxies section cannot receive the
+// dispatcher proxies block (duplicate key). The policy is rejected at build
+// time and the default rules block keeps the file authoritative.
+func TestBuildRejectsLocalProxiesSection(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	tpl := "proxy-providers:\n" +
+		"$PROVIDERS_BLOCK\n" +
+		"proxies:\n" +
+		"  - name: LOCAL-ONE\n" +
+		"    type: vless\n" +
+		"    server: 127.0.0.1\n" +
+		"    port: 443\n" +
+		"    uuid: 00000000-0000-0000-0000-000000000001\n" +
+		"proxy-groups:\n" +
+		"  - name: SELECTOR\n" +
+		"    type: select\n" +
+		"    proxies: [LOCAL-ONE]\n" +
+		"$SUBPOLICY_GROUPS\n" +
+		"\n" +
+		"$SUBPOLICY_BLOCK\n"
+	if err := os.WriteFile(tplPath, []byte(tpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCache(t, cache, "rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n")
+	accept := filepath.Join(dir, "accept-mihomo")
+	if err := os.WriteFile(accept, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	logFile := captureLogf(t)
+	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
+		t.Fatalf("policy rejection must degrade, not fail the build: %d", code)
+	}
+	assertDefaultFragment(t, out)
+	if log := fileBytes(t, logFile); !strings.Contains(log, "local proxies section") {
+		t.Fatalf("local-proxies rejection must be loud:\n%s", log)
+	}
+	composed, err := runGenerate(os.Environ(), []byte(tpl), fileBytes(t, filepath.Join(out, "block")), fileBytes(t, filepath.Join(out, "groups")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(composed), "\nproxies:"); n != 1 {
+		t.Fatalf("composed config must keep exactly one top-level proxies key, got %d\n%s", n, composed)
+	}
+}

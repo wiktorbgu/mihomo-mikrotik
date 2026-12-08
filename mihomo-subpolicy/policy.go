@@ -109,6 +109,7 @@ type envInfo struct {
 	providerNameModifiers        map[string][]string // provider -> name/filter modifier reasons
 	localRuleProviderNames       map[string]bool     // existing rule-provider names of the config
 	hasLocalRuleProvidersSection bool                // a rule-providers: key exists even if empty
+	hasLocalProxiesSection       bool                // a proxies: key exists even if empty
 }
 
 func defaultEnvInfo() *envInfo {
@@ -130,7 +131,10 @@ func defaultEnvInfo() *envInfo {
 // targets cannot be guaranteed through such a provider.
 func providerModifierReasons(pv map[string]any) []string {
 	var reasons []string
-	for _, field := range []string{"filter", "exclude-filter", "exclude-type", "include-type"} {
+	// Actual proxyProviderSchema fields that filter or rename exposed names.
+	// include-type is not a provider-schema field and must not be treated as
+	// one (group-level include-type is a different namespace).
+	for _, field := range []string{"filter", "exclude-filter", "exclude-type"} {
 		if v, ok := pv[field].(string); ok && v != "" {
 			reasons = append(reasons, field)
 		}
@@ -139,6 +143,25 @@ func providerModifierReasons(pv map[string]any) []string {
 		for _, field := range []string{"additional-prefix", "additional-suffix"} {
 			if v, ok := ov[field].(string); ok && v != "" {
 				reasons = append(reasons, "override."+field)
+			}
+		}
+		if v, ok := ov["proxy-name"]; ok && v != nil {
+			if list, isList := v.([]any); !isList || len(list) > 0 {
+				reasons = append(reasons, "override.proxy-name")
+			}
+		}
+		if v, ok := ov["override-expr"]; ok && v != nil {
+			switch t := v.(type) {
+			case []any:
+				if len(t) > 0 {
+					reasons = append(reasons, "override.override-expr")
+				}
+			case string:
+				if t != "" {
+					reasons = append(reasons, "override.override-expr")
+				}
+			default:
+				reasons = append(reasons, "override.override-expr")
 			}
 		}
 	}
@@ -179,6 +202,7 @@ func loadEnvInfo(buf []byte) (*envInfo, error) {
 		return nil, fmt.Errorf("yaml: %w", err)
 	}
 	_, env.hasLocalRuleProvidersSection = raw["rule-providers"]
+	_, env.hasLocalProxiesSection = raw["proxies"]
 	return env, nil
 }
 
@@ -439,6 +463,8 @@ func localNameCollision(kind, name, provider string) error {
 // strings and floats are not.
 func weakBool(v any) (value bool, ok bool) {
 	switch t := v.(type) {
+	case nil:
+		return false, true // weak decoder leaves the destination's false zero value
 	case bool:
 		return t, true
 	case int:
@@ -818,6 +844,9 @@ func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, er
 		// rules follows the template default route (GLOBAL) instead of
 		// falling back into the DISPATCH loop (which would recurse).
 		p.resolvedRules = append(p.resolvedRules, "MATCH,GLOBAL")
+	}
+	if e.env.hasLocalProxiesSection {
+		return nil, fmt.Errorf("template defines a local proxies section; the dispatcher proxies cannot be composed (duplicate top-level key)")
 	}
 	if len(p.serverRefs) > 0 {
 		if reasons := e.env.providerNameModifiers[provider]; len(reasons) > 0 {
