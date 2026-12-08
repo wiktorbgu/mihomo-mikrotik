@@ -1015,19 +1015,27 @@ func TestSubsetFilterUsesTextEndAnchor(t *testing.T) {
 	}
 }
 
-// The rule-provider class still checks its own local namespace: an imported
-// rule-provider may not duplicate a local rule-provider name.
-func TestLocalRuleProviderNameCollisionRejected(t *testing.T) {
+// F4: Shape A already has a local top-level rule-providers section, so any
+// imported rule-provider would make the generated config emit that key twice.
+// The policy must be rejected even when the names do not collide.
+func TestLocalRuleProvidersSectionRejectsImport(t *testing.T) {
 	env := mustEnv(t, shapeABase+`
 rule-providers:
-  "SUB1 ads":
+  local-ads:
     type: http
     behavior: domain
     url: https://example.com/local.yaml
 `)
 	doc := "rules:\n  - RULE-SET,ads,REJECT\n  - MATCH,DIRECT\nrule-providers:\n  ads:\n    behavior: domain\n    url: https://example.com/ads.yaml\n"
-	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil {
-		t.Fatal("an imported rule-provider duplicating a local rule-provider must be rejected")
+	_, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err == nil || !strings.Contains(err.Error(), "duplicate top-level key") {
+		t.Fatalf("an imported rule-provider beside a local rule-providers section must be rejected, got %v", err)
+	}
+
+	emptySection := mustEnv(t, shapeABase+"rule-providers: {}\n")
+	if _, err := newExtractor(emptySection).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "duplicate top-level key") {
+		t.Fatalf("even an empty local rule-providers key makes imports a duplicate, got %v", err)
 	}
 }
 

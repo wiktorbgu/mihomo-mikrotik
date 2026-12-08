@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -118,24 +119,32 @@ func clearRetentionPlan(stateDir string) {
 }
 
 // commit writes the plan atomically per provider, then applies confirmed
-// purges. It is a no-op for a plan without a state dir (tests).
-func (plan retentionPlan) commit() {
+// purges. It is a no-op for a plan without a state dir (tests). The first
+// error is returned so callers can keep the plan and retry instead of
+// claiming success.
+func (plan retentionPlan) commit() error {
 	if plan.stateDir == "" {
-		return
+		return nil
 	}
+	var firstErr error
 	names := make([]string, 0, len(plan.content))
 	for name := range plan.content {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		retainLastGood(plan.stateDir, name, plan.content[name])
+		if err := retainLastGood(plan.stateDir, name, plan.content[name]); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("retain %s: %w", name, err)
+		}
 	}
 	purges := append([]string(nil), plan.purge...)
 	sort.Strings(purges)
 	for _, name := range purges {
-		purgeLastGood(plan.stateDir, name)
+		if err := purgeLastGood(plan.stateDir, name); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("purge %s: %w", name, err)
+		}
 	}
+	return firstErr
 }
 
 // buildFragment renders both placeholders for the current cache state in
@@ -232,7 +241,9 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string][
 		if perr == nil && !sub.hasRules {
 			plan.purge = append(plan.purge, pv.name)
 			if !deferPurge {
-				purgeLastGood(stateDir, pv.name)
+				if err := purgeLastGood(stateDir, pv.name); err != nil {
+					notes = append(notes, "cannot purge retained policy of "+pv.name+": "+err.Error())
+				}
 			}
 			notes = append(notes, "provider "+pv.name+" carries no rules")
 			continue
@@ -280,40 +291,40 @@ func lastGoodPath(stateDir, provider string) string {
 // content-level: the regular extract pipeline re-derives the rendered
 // fragment from it, so the retained policy always stays consistent with the
 // live namespace mapping.
-func retainLastGood(stateDir, provider string, content []byte) {
+func retainLastGood(stateDir, provider string, content []byte) error {
 	if stateDir == "" {
-		return
+		return nil
 	}
 	path := lastGoodPath(stateDir, provider)
 	if cur, err := os.ReadFile(path); err == nil && bytes.Equal(cur, content) {
-		return // unchanged: nothing to store
+		return nil // unchanged: nothing to store
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		logf("cannot create %s: %v", filepath.Dir(path), err)
-		return
+		return fmt.Errorf("create %s: %w", filepath.Dir(path), err)
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, content, 0o644); err != nil {
-		logf("cannot write %s: %v", tmp, err)
-		return
+		return fmt.Errorf("write %s: %w", tmp, err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
-		logf("cannot update %s: %v", path, err)
+		return fmt.Errorf("update %s: %w", path, err)
 	}
+	return nil
 }
 
 // purgeLastGood deletes the retained content of one provider. It is called
 // when a successful fetch proves the subscription no longer carries rules:
 // keeping the old policy around would let a later import error resurrect it.
-func purgeLastGood(stateDir, provider string) {
+func purgeLastGood(stateDir, provider string) error {
 	if stateDir == "" {
-		return
+		return nil
 	}
 	path := lastGoodPath(stateDir, provider)
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		logf("cannot purge %s: %v", path, err)
+		return fmt.Errorf("remove %s: %w", path, err)
 	}
+	return nil
 }
 
 // retainedLastGood loads the retained last working content of one provider.

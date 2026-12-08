@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1178,5 +1180,205 @@ func TestEqualConfigWaitsForActivation(t *testing.T) {
 	}
 	if got, ok := retainedLastGood(r.opts.outDir, "SUB1"); !ok || string(got) != "candidate" {
 		t.Fatal("post-activation equal config must renew retention")
+	}
+}
+
+// F4: build-level composition decision. A template with a local
+// rule-providers section plus a subscription importing rule-providers must
+// fall back to the default rules block (one top-level key) and log the reason.
+func TestBuildRejectsImportedRuleProvidersBesideLocalSection(t *testing.T) {
+	dir, tplPath, cache := newBuildFixture(t)
+	tpl := "proxy-providers:\n" +
+		"$PROVIDERS_BLOCK\n" +
+		"proxy-groups:\n" +
+		"  - name: SELECTOR\n" +
+		"    type: select\n" +
+		"    proxies: [DIRECT]\n" +
+		"rule-providers:\n" +
+		"  local-ads:\n" +
+		"    type: http\n" +
+		"    behavior: domain\n" +
+		"    url: https://example.com/local.yaml\n" +
+		"$SUBPOLICY_GROUPS\n" +
+		"\n" +
+		"$SUBPOLICY_BLOCK\n"
+	if err := os.WriteFile(tplPath, []byte(tpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeCache(t, cache, "rules:\n  - RULE-SET,ads,REJECT\n  - MATCH,DIRECT\nrule-providers:\n  ads:\n    behavior: domain\n    url: https://example.com/ads.yaml\n")
+	accept := filepath.Join(dir, "accept-mihomo")
+	if err := os.WriteFile(accept, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "out")
+	logFile := captureLogf(t)
+	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
+		t.Fatalf("policy rejection must degrade, not fail the build: %d", code)
+	}
+	assertDefaultFragment(t, out)
+	if log := fileBytes(t, logFile); !strings.Contains(log, "local rule-providers section") {
+		t.Fatalf("the duplicate-section rejection must be loud:\n%s", log)
+	}
+	block := fileBytes(t, filepath.Join(out, "block"))
+	groups := fileBytes(t, filepath.Join(out, "groups"))
+	composed, err := runGenerate(os.Environ(), []byte(tpl), block, groups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(composed), "\nrule-providers:"); n != 1 {
+		t.Fatalf("composed config must keep exactly one top-level rule-providers key, got %d\n%s", n, composed)
+	}
+}
+
+// F5: transient template churn at startup retries instead of killing the
+// watcher permanently.
+func TestInitialTemplateReadRetriesOnChurn(t *testing.T) {
+	oldRead, oldStat := templateReadFile, templateStat
+	t.Cleanup(func() { templateReadFile, templateStat = oldRead, oldStat })
+	templateStat = func(string) fileKey { return fileKey{exists: true} }
+	reads := 0
+	templateReadFile = func(string) ([]byte, error) {
+		reads++
+		if reads < 3 {
+			return nil, errors.New("simulated churn")
+		}
+		return []byte("$SUBPOLICY_GROUPS\n$SUBPOLICY_BLOCK\n"), nil
+	}
+	logFile := captureLogf(t)
+	buf, key := readInitialTemplate("template.yaml", time.Millisecond)
+	if reads != 3 {
+		t.Fatalf("expected two retries, got %d reads", reads)
+	}
+	if !markerSet(buf) || !bytes.Contains(buf, []byte("$SUBPOLICY_GROUPS")) || !key.exists {
+		t.Fatalf("stable template not returned: %q %+v", buf, key)
+	}
+	if got := strings.Count(fileBytes(t, logFile), "not readable/stable yet"); got != 2 {
+		t.Fatalf("each retry must be logged, got %d:\n%s", got, fileBytes(t, logFile))
+	}
+}
+
+// F2: hardcoded HTTP providers in the template must enable the same
+// build/watch feature as $PROVIDERS_BLOCK providers: the watcher starts (the
+// entrypoint condition no longer checks PROVIDERS_BLOCK) and commits the boot
+// plan after the API answers.
+func TestWatchCommitsPlanWithHardcodedProvider(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PROVIDERS_BLOCK", "")
+	t.Setenv("PROVIDERS_LIST", "")
+	tpl := "proxy-providers:\n" +
+		"  SUB1:\n" +
+		"    type: http\n" +
+		"    url: \"https://panel.example.com/sub1\"\n" +
+		"    interval: 3600\n" +
+		"proxy-groups:\n" +
+		"  - name: SELECTOR\n" +
+		"    type: select\n" +
+		"    proxies: [DIRECT]\n" +
+		"$SUBPOLICY_GROUPS\n" +
+		"\n" +
+		"$SUBPOLICY_BLOCK\n"
+	tplPath := filepath.Join(dir, "template.yaml")
+	if err := os.WriteFile(tplPath, []byte(tpl), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cache := sub1CachePath(dir)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	good := "rules:\n  - DOMAIN,x.test,REJECT\n  - MATCH,DIRECT\n"
+	writeCache(t, cache, good)
+	accept := filepath.Join(dir, "accept-mihomo")
+	if err := os.WriteFile(accept, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outDir := filepath.Join(dir, ".subpolicy")
+	if code := runBuildFixture(t, dir, tplPath, outDir, accept); code != 0 {
+		t.Fatalf("hardcoded-provider build: %d", code)
+	}
+	if _, ok := loadRetentionPlan(outDir); !ok {
+		t.Fatal("hardcoded-provider build must persist the deferred plan")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte("placeholder: previous\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/version" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, req)
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+	opts := newOptions()
+	opts.workdir = dir
+	opts.configName = "config.yaml"
+	opts.outDir = outDir
+	opts.template = tplPath
+	opts.noValidate = true
+	opts.noApply = true
+	r := &regenerator{opts: opts, warnedFile: map[string]bool{}}
+	if err := r.cycle(); err != nil {
+		t.Fatalf("hardcoded-provider watch cycle: %v", err)
+	}
+	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != good {
+		t.Fatal("the plan must commit after the API answers for hardcoded providers")
+	}
+}
+
+// F7: a failed retention commit keeps the plan and does not claim success;
+// the next successful attempt commits and logs.
+func TestEnsureActivatedCommitFailureKeepsPlan(t *testing.T) {
+	stateDir := t.TempDir()
+	// A file where the lastgood directory must be makes MkdirAll fail while
+	// the plan file itself stays readable.
+	if err := os.WriteFile(filepath.Join(stateDir, lastGoodDirName), []byte("not-a-dir"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	plan := retentionPlan{stateDir: stateDir, content: map[string][]byte{"SUB1": []byte("candidate")}}
+	if err := plan.save(); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/version" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		http.NotFound(w, req)
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+
+	logFile := captureLogf(t)
+	r := &regenerator{opts: options{outDir: stateDir}}
+	active, err := r.ensureActivated()
+	if err == nil || !strings.Contains(err.Error(), "commit deferred retention plan") {
+		t.Fatalf("failed commit must surface as an error, got active=%v err=%v", active, err)
+	}
+	if active || r.activated {
+		t.Fatal("activation must not be claimed when the plan commit failed")
+	}
+	if _, ok := loadRetentionPlan(stateDir); !ok {
+		t.Fatal("the plan must be kept for retry")
+	}
+	if got := strings.Count(fileBytes(t, logFile), "committed the deferred boot plan"); got != 0 {
+		t.Fatalf("failed commit must not log success, got %d", got)
+	}
+
+	if err := os.Remove(filepath.Join(stateDir, lastGoodDirName)); err != nil {
+		t.Fatal(err)
+	}
+	active, err = r.ensureActivated()
+	if err != nil || !active {
+		t.Fatalf("retry must succeed: active=%v err=%v", active, err)
+	}
+	if _, ok := loadRetentionPlan(stateDir); ok {
+		t.Fatal("successful commit must remove the plan")
+	}
+	if got, ok := retainedLastGood(stateDir, "SUB1"); !ok || string(got) != "candidate" {
+		t.Fatal("retry must write the retained content")
+	}
+	if got := strings.Count(fileBytes(t, logFile), "committed the deferred boot plan"); got != 1 {
+		t.Fatalf("successful commit must log once, got %d", got)
 	}
 }

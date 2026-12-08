@@ -24,12 +24,45 @@ HELPER="${HELPER:-$REPO/mihomo-subpolicy/subpolicy}"
 TEMPLATE="$REPO/mihomo-fs/etc/mihomo_preset/template/default_config.yaml"
 MIHOMO_BIN="${MIHOMO_BIN:-}"
 
-if [[ ! -x "$HELPER" ]]; then
-  (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
-fi
+case "$HELPER" in
+  /*) ;;
+  *) HELPER="$(cd "$(dirname "$HELPER")" && pwd)/$(basename "$HELPER")" ;;
+esac
+
+helper_is_stale() { # (helper, source-dir)
+  find "$2" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+    -newer "$1" -print | grep -q .
+}
+
+ensure_helper_fresh() {
+  if [[ ! -x "$HELPER" ]]; then
+    (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
+    return
+  fi
+  if helper_is_stale "$HELPER" "$REPO/mihomo-subpolicy"; then
+    echo "helper $HELPER is older than mihomo-subpolicy sources; rebuilding" >&2
+    (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
+  fi
+}
+
+ensure_helper_fresh
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+
+# F6 guard logic: a source newer than the helper means staleness.
+GUARD_DIR="$WORK/guard-check"
+mkdir -p "$GUARD_DIR/src"
+touch -t 202001010000 "$GUARD_DIR/helper"
+touch -t 202001010001 "$GUARD_DIR/src/x.go"
+helper_is_stale "$GUARD_DIR/helper" "$GUARD_DIR/src" \
+  || { echo "FAIL: staleness guard missed a newer source"; exit 1; }
+touch -t 202001010002 "$GUARD_DIR/helper"
+if helper_is_stale "$GUARD_DIR/helper" "$GUARD_DIR/src"; then
+  echo "FAIL: staleness guard rejected a fresh helper"; exit 1
+fi
+echo "ok: helper staleness guard compares source mtimes"
+
 export CONFIG="default_config.yaml"
 export WORKDIR="$WORK/work/etc/mihomo"
 mkdir -p "$WORKDIR"
@@ -525,6 +558,11 @@ B_BLOCK_ONLY="$(run_entrypoint_gate_env 1 "$BLOCK_ONLY_TEMPLATE" "")"
   echo "FAIL: BLOCK-only skip must log nothing but the skip message: $(cat "$GATE_LOG")"; exit 1; }
 grep -B12 'subpolicy watch -template' "$REPO/entrypoint.sh" | grep -q 'SUBPOLICY_GROUPS' || {
   echo "FAIL: the watcher start condition must require \$SUBPOLICY_GROUPS"; exit 1; }
+if grep -B4 'subpolicy watch -template' "$REPO/entrypoint.sh" | grep -q 'PROVIDERS_BLOCK'; then
+  echo "FAIL: the watcher must also support templates with hardcoded providers"; exit 1
+fi
+grep -A1 'subpolicy watch -template' "$REPO/entrypoint.sh" | grep -q -- '-out "\$WORKDIR/.subpolicy"' || {
+  echo "FAIL: the watcher invocation must pass -out explicitly"; exit 1; }
 grep -B12 'subpolicy build -template' "$REPO/entrypoint.sh" | grep -q 'SUBPOLICY_GROUPS' || {
   echo "FAIL: the helper build branch must require \$SUBPOLICY_GROUPS"; exit 1; }
 echo "ok: BLOCK-only template skips import loudly (GROUPS missing, watcher gated)"
@@ -568,34 +606,128 @@ print("ok: gate-off and helper-masked cold starts (no ROUTING group, no sub-rule
 EOF
 
 # ---------------------------------------------------------------------------
-# 4c. bounded final `mihomo -t` (N3): the entrypoint helper must kill a
-#     wedged validation binary at the deadline and return the timeout code,
-#     which routes into the same restore/exit path.
+# 4c. F1: portable bounded final `mihomo -t`. A watchdog SIGKILLs the child
+#     at the deadline even when it ignores TERM; timeout detection is keyed
+#     on the watchdog flag, not on an arbitrary exit code. Run the extracted
+#     functions under sh, dash and Alpine ash (when available).
 # ---------------------------------------------------------------------------
-VALIDATE_FN="$(sed -n '/^subpolicy_mihomo_test()/,/^}/p' "$REPO/entrypoint.sh")"
-[[ -n "$VALIDATE_FN" ]] || { echo "FAIL: subpolicy_mihomo_test not found"; exit 1; }
+F1_SCRIPT="$WORK/f1-final-validate.sh"
+{
+  cat <<'F1HEAD'
+#!/bin/sh
+set -u
+BASEDIR=$1
+LOGFILE="$BASEDIR/log"
+mkdir -p "$BASEDIR"
+fail() { echo "FAIL: $*" >&2; exit 1; }
+log() { printf '%s\n' "$*" >> "$LOGFILE"; }
+SUBPOLICY_VALIDATE_TIMEOUT=1
+F1HEAD
+  sed -n '/^subpolicy_mihomo_test()/,/^}/p' "$REPO/entrypoint.sh"
+  sed -n '/^subpolicy_final_validate()/,/^}/p' "$REPO/entrypoint.sh"
+  cat <<'F1TAIL'
+
+# Case 1: TERM-ignoring child -> SIGKILL at the deadline, cause logged once,
+# previous config restored, plan discarded, no surviving child.
+case_dir="$BASEDIR/f1-term-ignore"
+rm -rf "$case_dir"; mkdir -p "$case_dir/bin" "$case_dir/work/.subpolicy"
+cat > "$case_dir/bin/mihomo" <<'MIHOMO'
+#!/bin/sh
+echo $$ > "$PIDFILE"
+trap '' TERM
+while :; do sleep 1; done
+MIHOMO
+chmod +x "$case_dir/bin/mihomo"
+export PIDFILE="$case_dir/pid"
+export PATH="$case_dir/bin:$PATH"
+WORKDIR="$case_dir/work"
+CONFIG=default_config.yaml
+SUBPOLICY_PREV_CONFIG="$WORKDIR/$CONFIG.subpolicy-prev"
+printf 'previous\n' > "$WORKDIR/$CONFIG"
+printf 'previous\n' > "$SUBPOLICY_PREV_CONFIG"
+printf 'stale-plan\n' > "$WORKDIR/.subpolicy/retention-plan.json"
+: > "$LOGFILE"
+start=$(date +%s)
+( subpolicy_final_validate )
+rc=$?
+elapsed=$(( $(date +%s) - start ))
+[ "$rc" = "0" ] || fail "timeout restore rc=$rc"
+[ "$elapsed" -lt 5 ] || fail "timeout was not bounded (${elapsed}s)"
+[ "$(cat "$WORKDIR/$CONFIG")" = "previous" ] || fail "previous config not restored"
+[ ! -e "$WORKDIR/.subpolicy/retention-plan.json" ] || fail "plan not discarded"
+[ ! -e "$SUBPOLICY_PREV_CONFIG" ] || fail "pre-write copy not consumed"
+[ "$(grep -c 'timed out after 1s' "$LOGFILE" || true)" = "1" ] || fail "timeout cause not logged once"
+[ "$(grep -c 'previous config restored' "$LOGFILE" || true)" = "1" ] || fail "restore not logged"
+child=$(cat "$PIDFILE")
+if kill -0 "$child" 2>/dev/null; then fail "TERM-ignoring child survived SIGKILL"; fi
+
+# Case 2: a child that merely exits 124 must NOT be reported as a timeout.
+case_dir="$BASEDIR/f1-exit-124"
+rm -rf "$case_dir"; mkdir -p "$case_dir/bin" "$case_dir/work/.subpolicy"
+cat > "$case_dir/bin/mihomo" <<'MIHOMO'
+#!/bin/sh
+exit 124
+MIHOMO
+chmod +x "$case_dir/bin/mihomo"
+export PATH="$case_dir/bin:$PATH"
+WORKDIR="$case_dir/work"
+CONFIG=default_config.yaml
+SUBPOLICY_PREV_CONFIG="$WORKDIR/$CONFIG.subpolicy-prev"
+printf 'previous\n' > "$WORKDIR/$CONFIG"
+printf 'previous\n' > "$SUBPOLICY_PREV_CONFIG"
+: > "$LOGFILE"
+( subpolicy_final_validate )
+rc=$?
+[ "$rc" = "0" ] || fail "arbitrary-124 restore rc=$rc"
+[ "$(grep -c 'timed out after' "$LOGFILE" || true)" = "0" ] || fail "arbitrary 124 misreported as timeout"
+[ "$(grep -c 'generated config rejected' "$LOGFILE" || true)" = "1" ] || fail "rejection not logged"
+
+# Case 3: timeout with no previous config exits 1 and does not exec an
+# invalid file.
+case_dir="$BASEDIR/f1-no-previous"
+rm -rf "$case_dir"; mkdir -p "$case_dir/bin" "$case_dir/work/.subpolicy"
+cat > "$case_dir/bin/mihomo" <<'MIHOMO'
+#!/bin/sh
+trap '' TERM
+while :; do sleep 1; done
+MIHOMO
+chmod +x "$case_dir/bin/mihomo"
+export PATH="$case_dir/bin:$PATH"
+WORKDIR="$case_dir/work"
+CONFIG=default_config.yaml
+SUBPOLICY_PREV_CONFIG="$WORKDIR/$CONFIG.subpolicy-prev"
+: > "$LOGFILE"
+( subpolicy_final_validate )
+rc=$?
+[ "$rc" != "0" ] || fail "timeout without previous config must exit nonzero"
+[ "$(grep -c 'no previous config exists' "$LOGFILE" || true)" = "1" ] || fail "no-previous cause not logged"
+[ ! -e "$WORKDIR/$CONFIG" ] || fail "invalid config left behind"
+echo "f1-ok"
+F1TAIL
+} > "$F1_SCRIPT"
 grep -q "timed out after" "$REPO/entrypoint.sh" \
   || { echo "FAIL: the validation timeout cause is not logged"; exit 1; }
-mkdir -p "$WORK/slow-bin"
-cat > "$WORK/slow-bin/mihomo" <<'EOF'
-#!/bin/sh
-sleep 5
-EOF
-chmod +x "$WORK/slow-bin/mihomo"
-(
-  set +e
-  SUBPOLICY_VALIDATE_TIMEOUT=1
-  WORKDIR="$WORK" CONFIG=default_config.yaml
-  eval "$VALIDATE_FN"
-  PATH="$WORK/slow-bin:$PATH"
-  start=$(date +%s)
-  rc=0; subpolicy_mihomo_test >/dev/null 2>&1 || rc=$?
-  elapsed=$(( $(date +%s) - start ))
-  [[ "$rc" = "124" ]] || { echo "FAIL: slow mihomo -t rc=$rc (want 124)"; exit 1; }
-  [[ "$elapsed" -lt 5 ]] || { echo "FAIL: slow mihomo -t was not bounded (${elapsed}s)"; exit 1; }
-)
-[[ $? -eq 0 ]] || exit 1
-echo "ok: final mihomo -t is bounded and returns the timeout cause"
+[[ -s "$F1_SCRIPT" ]] || { echo "FAIL: F1 test script missing"; exit 1; }
+run_f1() { # (label, interpreter...)
+  local label="$1"; shift
+  "$@" "$F1_SCRIPT" "$WORK/f1-$label" >"$WORK/f1-$label.out" 2>&1 \
+    || { echo "FAIL: F1 portable validation test failed under $label"; cat "$WORK/f1-$label.out" "$WORK/f1-$label/log" 2>/dev/null; exit 1; }
+  echo "ok: final mihomo -t watchdog under $label (TERM ignored, flag-keyed timeout, restore/exit)"
+}
+run_f1 sh sh
+if command -v dash >/dev/null 2>&1; then
+  run_f1 dash dash
+fi
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  F1_ASH_IMG="${BOOT_GUARD_IMG:-alpine:3.21}"
+  if docker image inspect "$F1_ASH_IMG" >/dev/null 2>&1 || docker pull -q "$F1_ASH_IMG" >/dev/null 2>&1; then
+    run_f1 ash docker run --rm -u "$(id -u):$(id -g)" -v "$WORK:$WORK" "$F1_ASH_IMG" sh "$F1_SCRIPT" "$WORK/f1-ash"
+  else
+    echo "SKIP: cannot obtain $F1_ASH_IMG; ash watchdog test not run"
+  fi
+else
+  echo "SKIP: Docker unavailable; ash watchdog test not run"
+fi
 
 # ---------------------------------------------------------------------------
 # 5. degraded boot: any `subpolicy build` failure must emit the unchanged
@@ -691,14 +823,25 @@ chmod +x /usr/bin/mihomo
 cat > /usr/bin/subpolicy <<'WRAP'
 #!/bin/bash
 : > /wrapper-ran
-if [ "$1" = "watch" ]; then exit 0; fi
+if [ "$1" = "watch" ]; then
+  : > /watch-ran
+  if [ -f "${WORKDIR}/.subpolicy/retention-plan.json" ]; then : > /plan-at-watch; fi
+  if [ "${SUBPOLICY_MASK_MODE:-}" = "f3" ]; then
+    # F3 discrimination: no caches means the real watcher cannot create a
+    # fresh retention plan; only a leftover boot plan could write last-good
+    # after the fake /version answer.
+    rm -rf "${WORKDIR:?}/proxies"
+    exec /subpolicy-real "$@"
+  fi
+  exit 0
+fi
 subpolicy_real_rc=0
 case "${SUBPOLICY_MASK_MODE:-}" in
-  missing|empty)
+  missing|empty|f3)
     /subpolicy-real "$@" || subpolicy_real_rc=$?
     case "${SUBPOLICY_MASK_MODE}" in
       missing) rm -f "${WORKDIR:?}/.subpolicy/block" ;;
-      empty)   : > "${WORKDIR:?}/.subpolicy/block" ;;
+      empty|f3) : > "${WORKDIR:?}/.subpolicy/block" ;;
     esac
     exit "$subpolicy_real_rc"
     ;;
@@ -771,8 +914,9 @@ echo "ok: M1 (build failed, no fallback file) still refuses loudly with exit 1"
 # final envsubst validation on the import path: healthy boots validate the
 # exact generated file, and a pre-existing config is protected by the
 # pre-write copy (restored atomically on failure)
-boot_previous() {
-  export SUBPOLICY_MASK_MODE=real
+boot_previous() { # (mask-mode, default real)
+  export SUBPOLICY_MASK_MODE="${1:-real}"
+  rm -f /watch-ran /plan-at-watch
   rm -rf /work && mkdir -p /work/etc/mihomo/proxies /work/etc/mihomo/.subpolicy/lastgood
   printf 'sentinel: previous-boot\n' > /previous-sentinel
   cp /previous-sentinel /work/etc/mihomo/default_config.yaml
@@ -839,6 +983,63 @@ grep -q 'no previous config exists to restore' /boot.log \
   || fail "an invalid generated config must not be left behind for exec"
 echo "ok: validation failure without any previous config exits 1 instead of exec'ing it"
 rm -f /reject-test
+
+# F3: helper exit 0 with an emptied block -> entrypoint substitutes the
+# default block and must remove the plan before the watcher starts. A fake
+# /version answer plus a real watcher and no caches makes any leftover plan
+# the only possible writer of last-good.
+start_fake_api() {
+  command -v nc >/dev/null 2>&1 || fail "busybox nc missing for the fake API"
+  (
+    while :; do
+      printf 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}' |
+        nc -l -p "${UI_PORT:-9090}" >/dev/null 2>&1 || sleep 0.1
+    done
+  ) &
+  API_PID=$!
+}
+start_fake_api
+sleep 0.3
+rc=0; boot_previous f3 || rc=$?
+sleep 4
+kill "$API_PID" 2>/dev/null
+wait "$API_PID" 2>/dev/null
+[ "$rc" = "0" ] || fail "F3 boot must not exit (rc=$rc)"
+[ -f /watch-ran ] || fail "F3: watcher did not start"
+[ ! -e /plan-at-watch ] || { ls -la /work/etc/mihomo/.subpolicy; grep -n 'retention plan' /boot.log; fail "F3: retention plan still present when the watcher started"; }
+[ ! -e /work/etc/mihomo/.subpolicy/retention-plan.json ] \
+  || fail "F3: default-block substitution must remove the retention plan"
+cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+  || fail "F3: no last-good may be committed for a default-block config"
+grep -q 'discarded the deferred retention plan because no policy block was activated' /boot.log \
+  || fail "F3: plan discard must be logged"
+echo "ok: default-block substitution discards the plan; watcher/API cannot commit it"
+
+# F2: a template with hardcoded HTTP providers and an empty PROVIDERS_BLOCK
+# must still start the watcher (the build branch already supports it).
+rm -rf /work && mkdir -p /work/etc/mihomo/template
+cat > /work/etc/mihomo/template/hardcoded.yaml <<'HARDCODED'
+proxy-providers:
+  HC:
+    type: http
+    url: "https://hardcoded.example.com/sub"
+    interval: 3600
+proxy-groups:
+  - name: SELECTOR
+    type: select
+    proxies: [DIRECT]
+$SUBPOLICY_GROUPS
+
+$SUBPOLICY_BLOCK
+HARDCODED
+unset SUB1 SUB2
+export WORKDIR=/work/etc/mihomo CONFIG=hardcoded.yaml IMPORT_RULES=1 SUBPOLICY_MASK_MODE=real
+export PROVIDERS_BLOCK="" PROVIDERS_LIST=""
+rm -f /watch-ran /plan-at-watch
+rc=0; bash /repo/entrypoint.sh > /boot.log 2>&1 || rc=$?
+[ "$rc" = "0" ] || fail "F2 hardcoded-provider boot exited $rc"
+[ -f /watch-ran ] || { cat /boot.log; fail "F2: watcher did not start for a hardcoded-provider template"; }
+echo "ok: hardcoded-provider template starts the watcher with empty PROVIDERS_BLOCK"
 
 # IMPORT_RULES=1 with a user-defined config file: the user's own rules stand
 # byte-identical, the skip is loud and distinct, no subpolicy runs at all

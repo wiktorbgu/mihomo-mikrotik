@@ -270,11 +270,7 @@ func runWatch(args []string) int {
 		logf("watch needs -template or $TEMPLATE_FILE")
 		return 2
 	}
-	tplBytes, tplKey, err := readTemplateStable(opts.template)
-	if err != nil {
-		logf("template %s not readable: %v", opts.template, err)
-		return 1
-	}
+	tplBytes, tplKey := readInitialTemplate(opts.template, opts.interval)
 	if !markerSet(tplBytes) || !bytes.Contains(tplBytes, []byte("$SUBPOLICY_GROUPS")) {
 		logf("template %s misses the $SUBPOLICY_BLOCK/$SUBPOLICY_GROUPS markers; policies are not managed", opts.template)
 		return 0
@@ -332,7 +328,11 @@ func (r *regenerator) cycle() error {
 	// The watcher starts before exec mihomo. Do not touch config/retention
 	// until the local controller API proves the core is actually running the
 	// validated boot config; commit the deferred boot retention plan then.
-	if !r.ensureActivated() {
+	active, err := r.ensureActivated()
+	if err != nil {
+		return err
+	}
+	if !active {
 		return nil
 	}
 	regenErr := r.regenCycle()
@@ -354,9 +354,9 @@ func (r *regenerator) cycle() error {
 // evidence: only then may the deferred boot retention plan be committed.
 // Before that, cycles are skipped so neither the generated==current settle nor
 // a config change can advance retention ahead of a running core.
-func (r *regenerator) ensureActivated() bool {
+func (r *regenerator) ensureActivated() (bool, error) {
 	if r.activated {
-		return true
+		return true, nil
 	}
 	if _, err := r.apiGet("/version"); err != nil {
 		note := fmt.Sprintf("selector: controller API not ready (%v); deferred retention not applied", err)
@@ -364,16 +364,20 @@ func (r *regenerator) ensureActivated() bool {
 			logf("%s", note)
 			r.activationNote = note
 		}
-		return false
+		return false, nil
 	}
-	r.activated = true
-	r.activationNote = ""
 	if plan, ok := loadRetentionPlan(r.opts.outDir); ok {
-		plan.commit()
+		if err := plan.commit(); err != nil {
+			// Keep the plan for the next cycle; do not claim activation until
+			// the retention write actually succeeded.
+			return false, fmt.Errorf("commit deferred retention plan: %w", err)
+		}
 		clearRetentionPlan(r.opts.outDir)
 		logf("retention: committed the deferred boot plan after the controller API became available")
 	}
-	return true
+	r.activated = true
+	r.activationNote = ""
+	return true, nil
 }
 
 // templateReadFile/templateStat are seams for the stat-before/stat-after
@@ -402,6 +406,23 @@ func readTemplateStable(path string) ([]byte, fileKey, error) {
 		}
 	}
 	return nil, fileKey{}, fmt.Errorf("template %s kept changing while being read", path)
+}
+
+// readInitialTemplate keeps retrying the startup template read instead of
+// dying on transient churn. The watcher only needs the bytes once; a
+// genuinely unreadable template is retried each interval and logged.
+func readInitialTemplate(path string, interval time.Duration) ([]byte, fileKey) {
+	for {
+		buf, key, err := readTemplateStable(path)
+		if err == nil {
+			return buf, key
+		}
+		logf("template %s not readable/stable yet: %v; retrying in %s", path, err, interval)
+		if interval <= 0 {
+			interval = time.Second
+		}
+		time.Sleep(interval)
+	}
 }
 
 // loadTemplate returns the template bytes matching the current stat identity.
@@ -518,7 +539,9 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 		}
 		// The active file already carries exactly these bytes and the core is
 		// known to be running (API answered), so it is safe to renew retention.
-		plan.commit()
+		if err := plan.commit(); err != nil {
+			return fmt.Errorf("commit retention plan: %w", err)
+		}
 		return r.settleRegen(snap)
 	}
 
@@ -557,7 +580,9 @@ func (r *regenerator) applyFragment(tplBytes []byte, current []byte, snap map[st
 	logf("config reloaded: %s", reloadSummary(frag))
 	// A successful PUT is direct activation evidence: the running core parsed
 	// and applied this exact staged config.
-	plan.commit()
+	if err := plan.commit(); err != nil {
+		return fmt.Errorf("commit retention plan: %w", err)
+	}
 	return r.settleRegen(snap)
 }
 

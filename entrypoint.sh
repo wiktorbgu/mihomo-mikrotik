@@ -841,6 +841,8 @@ if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin
     # сборка может упасть, но helper обязан оставить дефолтный блок правил
     # Shape A (деградация без потери правил); ошибка не проглатываем.
     SUBPOLICY_BUILD_ERR=1
+    # a failed build must never leave a plan from this attempt behind
+    rm -f "$WORKDIR/.subpolicy/retention-plan.json" 2>/dev/null
     log "subpolicy: build failed, see helper log above; using default template rules block (degraded)"
   fi
   if [ -s "$WORKDIR/.subpolicy/block" ]; then
@@ -861,6 +863,11 @@ if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin
     # прочитанному файлу, а не честности helper — тот же дефолтный блок,
     # тот же громкий лог, без exit, чтобы правила при загрузке сохранились.
     log "subpolicy: helper succeeded but wrote no/empty rules block; using the plain template rules block"
+    # The activated config will not contain the helper's policy fragments, so
+    # its deferred retention plan has no matching provenance: discard it.
+    if rm -f "$WORKDIR/.subpolicy/retention-plan.json" 2>/dev/null; then
+      log "subpolicy: discarded the deferred retention plan because no policy block was activated"
+    fi
     SUBPOLICY_BLOCK=$(subpolicy_default_rules)
   fi
 elif [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] \
@@ -909,66 +916,82 @@ fi
 # The helper already validated its composed candidate, but envsubst is the
 # final writer: validate the exact file Mihomo is about to exec. Master and
 # disabled paths (IMPORT_RULES off) are untouched. The check is bounded so a
-# wedged mihomo -t cannot block container startup forever.
+# wedged mihomo -t cannot block container startup forever. A background
+# watchdog SIGKILLs the child at the deadline: no timeout(1) semantics and no
+# dependency on whether the binary reacts to TERM or which exit code it uses.
 SUBPOLICY_VALIDATE_TIMEOUT=60
 subpolicy_mihomo_test() {
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "$SUBPOLICY_VALIDATE_TIMEOUT" mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG"
-    return $?
-  fi
-  # portable fallback: bounded wait + kill when timeout(1) is absent
+  _subpolicy_flag="$WORKDIR/.subpolicy-validate-timeout.$$"
+  rm -f "$_subpolicy_flag"
+  SUBPOLICY_VALIDATE_TIMED_OUT=0
   mihomo -t -d "$WORKDIR" -f "$WORKDIR/$CONFIG" &
   _subpolicy_pid=$!
-  _subpolicy_waited=0
-  while kill -0 "$_subpolicy_pid" 2>/dev/null; do
-    if [ "$_subpolicy_waited" -ge "$SUBPOLICY_VALIDATE_TIMEOUT" ]; then
+  (
+    sleep "$SUBPOLICY_VALIDATE_TIMEOUT"
+    if kill -0 "$_subpolicy_pid" 2>/dev/null; then
+      : > "$_subpolicy_flag"
       kill -9 "$_subpolicy_pid" 2>/dev/null
-      wait "$_subpolicy_pid" 2>/dev/null
-      return 124
     fi
-    sleep 1
-    _subpolicy_waited=$((_subpolicy_waited + 1))
-  done
-  wait "$_subpolicy_pid"
+  ) &
+  _subpolicy_watchdog=$!
+  _subpolicy_rc=0
+  wait "$_subpolicy_pid" || _subpolicy_rc=$?
+  kill "$_subpolicy_watchdog" 2>/dev/null
+  wait "$_subpolicy_watchdog" 2>/dev/null
+  if [ -f "$_subpolicy_flag" ]; then
+    rm -f "$_subpolicy_flag"
+    SUBPOLICY_VALIDATE_TIMED_OUT=1
+    return 124
+  fi
+  rm -f "$_subpolicy_flag"
+  return "$_subpolicy_rc"
 }
 
-if [ "${SUBPOLICY_BOOT_VALIDATE:-0}" = "1" ]; then
+subpolicy_final_validate() {
   SUBPOLICY_VALIDATE_RC=0
   subpolicy_mihomo_test || SUBPOLICY_VALIDATE_RC=$?
   if [ "$SUBPOLICY_VALIDATE_RC" -eq 0 ]; then
     rm -f "$SUBPOLICY_PREV_CONFIG"
-  else
-    case "$SUBPOLICY_VALIDATE_RC" in
-      124|137) log "subpolicy: 'mihomo -t' timed out after ${SUBPOLICY_VALIDATE_TIMEOUT}s" ;;
-    esac
-    log "subpolicy: generated config rejected by 'mihomo -t'; refusing to start an invalid config"
-    # The deferred retention plan belongs to the rejected candidate: discard
-    # it so the previous last-good content stays authoritative.
-    rm -f "$WORKDIR/.subpolicy/retention-plan.json" 2>/dev/null
+    return 0
+  fi
+  if [ "$SUBPOLICY_VALIDATE_TIMED_OUT" = "1" ]; then
+    log "subpolicy: 'mihomo -t' timed out after ${SUBPOLICY_VALIDATE_TIMEOUT}s"
+  fi
+  log "subpolicy: generated config rejected by 'mihomo -t'; refusing to start an invalid config"
+  # The deferred retention plan belongs to the rejected candidate: discard
+  # it so the previous last-good content stays authoritative.
+  if rm -f "$WORKDIR/.subpolicy/retention-plan.json" 2>/dev/null; then
     log "subpolicy: discarded the deferred retention plan of the rejected config"
-    if [ -n "$SUBPOLICY_PREV_CONFIG" ] && [ -f "$SUBPOLICY_PREV_CONFIG" ]; then
-      if mv -f "$SUBPOLICY_PREV_CONFIG" "$WORKDIR/$CONFIG"; then
-        log "subpolicy: previous config restored after the validation failure"
-      else
-        log "subpolicy: failed to restore the previous config; exiting instead of exec'ing an invalid one"
-        exit 1
-      fi
+  else
+    log "subpolicy: could not discard the deferred retention plan of the rejected config"
+  fi
+  if [ -n "$SUBPOLICY_PREV_CONFIG" ] && [ -f "$SUBPOLICY_PREV_CONFIG" ]; then
+    if mv -f "$SUBPOLICY_PREV_CONFIG" "$WORKDIR/$CONFIG"; then
+      log "subpolicy: previous config restored after the validation failure"
     else
-      log "subpolicy: no previous config exists to restore; exiting instead of exec'ing an invalid one"
-      rm -f "$WORKDIR/$CONFIG"
+      log "subpolicy: failed to restore the previous config; exiting instead of exec'ing an invalid one"
       exit 1
     fi
+  else
+    log "subpolicy: no previous config exists to restore; exiting instead of exec'ing an invalid one"
+    rm -f "$WORKDIR/$CONFIG"
+    exit 1
   fi
+}
+
+if [ "${SUBPOLICY_BOOT_VALIDATE:-0}" = "1" ]; then
+  subpolicy_final_validate
 fi
 
 # фоновый наблюдатель subpolicy: перечитывает кэш подписок и применяет обновлённые
 # правила через перезагрузку конфигурации Mihomo (PUT /configs) без перезапуска
 # контейнера. Частота скачиваний остаётся PROVIDER_INTERVAL самих подписок;
 # наблюдатель лишь замечает свежие кэши (проверка каждые 10 секунд, чтение локальных файлов).
-if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] && [ -n "$PROVIDERS_BLOCK" ] \
+if [ "${IMPORT_RULES:-0}" = "1" ] && [ "${ENVSUBST:-1}" -eq 1 ] && [ -x /usr/bin/subpolicy ] \
    && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 2>/dev/null \
    && grep -qF '$SUBPOLICY_GROUPS' "$TEMPLATE_FILE" 2>/dev/null; then
-  /usr/bin/subpolicy watch -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" -interval 10s &
+  /usr/bin/subpolicy watch -template "$TEMPLATE_FILE" -workdir "$WORKDIR" -config-name "$CONFIG" \
+    -interval 10s -out "$WORKDIR/.subpolicy" &
 fi
 
 CMD_MIHOMO="${@:-"-d $WORKDIR -f $WORKDIR/$CONFIG"}"

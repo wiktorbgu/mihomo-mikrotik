@@ -93,9 +93,10 @@ type httpProvider struct {
 
 // envInfo is the name universe imported policies must fit into.
 type envInfo struct {
-	localNames             map[string]bool // existing proxy/group names of the config
-	providerNames          map[string]bool
-	localRuleProviderNames map[string]bool // existing rule-provider names of the config
+	localNames                   map[string]bool // existing proxy/group names of the config
+	providerNames                map[string]bool
+	localRuleProviderNames       map[string]bool // existing rule-provider names of the config
+	hasLocalRuleProvidersSection bool            // a rule-providers: key exists even if empty
 }
 
 func defaultEnvInfo() *envInfo {
@@ -132,6 +133,13 @@ func loadEnvInfo(buf []byte) (*envInfo, error) {
 	for name := range cfg.RuleProviders {
 		env.localRuleProviderNames[name] = true
 	}
+	// An empty `rule-providers:` key still makes a second top-level key a
+	// duplicate for strict YAML readers, so track section presence too.
+	var raw map[string]any
+	if err := yaml.Unmarshal(buf, &raw); err != nil {
+		return nil, fmt.Errorf("yaml: %w", err)
+	}
+	_, env.hasLocalRuleProvidersSection = raw["rule-providers"]
 	return env, nil
 }
 
@@ -699,6 +707,13 @@ func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, er
 		// rules follows the template default route (GLOBAL) instead of
 		// falling back into the DISPATCH loop (which would recurse).
 		p.resolvedRules = append(p.resolvedRules, "MATCH,GLOBAL")
+	}
+	if len(p.ruleProviders) > 0 &&
+		(len(e.env.localRuleProviderNames) > 0 || e.env.hasLocalRuleProvidersSection) {
+		// The generated fragments carry their own top-level `rule-providers:`
+		// section. With a local section already present in Shape A, emitting
+		// it would produce a duplicate key that strict YAML readers reject.
+		return nil, fmt.Errorf("subscription %s imports rule-providers, but the template already defines a local rule-providers section; refusing to emit a duplicate top-level key", provider)
 	}
 	if p.canonicalKey == "" {
 		p.canonicalKey = provider

@@ -27,6 +27,29 @@ HELPER="${HELPER:-$REPO/mihomo-subpolicy/subpolicy}"
 TEMPLATE="$REPO/mihomo-fs/etc/mihomo_preset/template/default_config.yaml"
 MIHOMO_BIN="${MIHOMO_BIN:?set MIHOMO_BIN to a locally built mihomo binary (pinned version)}"
 
+case "$HELPER" in
+  /*) ;;
+  *) HELPER="$(cd "$(dirname "$HELPER")" && pwd)/$(basename "$HELPER")" ;;
+esac
+
+helper_is_stale() { # (helper, source-dir)
+  find "$2" -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+    -newer "$1" -print | grep -q .
+}
+
+ensure_helper_fresh() {
+  if [[ ! -x "$HELPER" ]]; then
+    (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
+    return
+  fi
+  if helper_is_stale "$HELPER" "$REPO/mihomo-subpolicy"; then
+    echo "helper $HELPER is older than mihomo-subpolicy sources; rebuilding" >&2
+    (cd "$REPO/mihomo-subpolicy" && go build -o "$HELPER" .)
+  fi
+}
+
+ensure_helper_fresh
+
 WORK="$(mktemp -d)"
 PIDS=""
 # propagate the suite's own verdict as the exit code: errexit applies inside
