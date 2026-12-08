@@ -65,14 +65,21 @@ type delayRecord struct {
 	Delay int `json:"delay"`
 }
 
-type apiProxy struct {
-	Name    string        `json:"name"`
+type apiProxyState struct {
 	Alive   bool          `json:"alive"`
 	History []delayRecord `json:"history"`
 }
 
+type apiProxy struct {
+	Name    string                   `json:"name"`
+	Alive   bool                     `json:"alive"`
+	History []delayRecord            `json:"history"`
+	Extra   map[string]apiProxyState `json:"extra"`
+}
+
 type apiProvider struct {
 	Name    string     `json:"name"`
+	TestURL string     `json:"testUrl"`
 	Proxies []apiProxy `json:"proxies"`
 }
 
@@ -84,23 +91,34 @@ type poolStatus struct {
 
 // measuredDelay returns the latest successful delay (0 entries are failed or
 // missing tests, mirroring mihomo's URLTest bookkeeping).
-func measuredDelay(p apiProxy) int {
-	for i := len(p.History) - 1; i >= 0; i-- {
-		if p.History[i].Delay > 0 {
-			return p.History[i].Delay
+func measuredDelay(history []delayRecord) int {
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Delay > 0 {
+			return history[i].Delay
 		}
 	}
 	return -1
 }
 
-func poolFromAPI(p apiProvider) poolStatus {
+// poolFromAPI evaluates per-URL health-check state when the pinned Mihomo
+// exposes `extra[<testUrl>]`; the aggregate alive/history fields can mix
+// different test URLs, so they are only a fallback for a missing entry.
+func poolFromAPI(p apiProvider, hcURL string) poolStatus {
 	st := poolStatus{Provider: p.Name, Best: -1}
 	for _, px := range p.Proxies {
-		if !px.Alive {
+		alive := px.Alive
+		history := px.History
+		if hcURL != "" {
+			if extra, ok := px.Extra[hcURL]; ok {
+				alive = extra.Alive
+				history = extra.History
+			}
+		}
+		if !alive {
 			continue
 		}
 		st.Alive++
-		if d := measuredDelay(px); d >= 0 && (st.Best < 0 || d < st.Best) {
+		if d := measuredDelay(history); d >= 0 && (st.Best < 0 || d < st.Best) {
 			st.Best = d
 		}
 	}

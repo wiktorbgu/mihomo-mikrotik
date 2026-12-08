@@ -242,11 +242,20 @@ func shapeAState(tplBytes []byte) ([]httpProvider, *envInfo, error) {
 	return providers, env, nil
 }
 
-func readCaches(workdir string, providers []httpProvider) map[string][]byte {
-	caches := map[string][]byte{}
+func readCaches(workdir string, providers []httpProvider) map[string]cacheEntry {
+	caches := map[string]cacheEntry{}
 	for _, pv := range providers {
-		if buf, err := os.ReadFile(providerCachePath(workdir, pv)); err == nil {
-			caches[pv.name] = buf
+		path := providerCachePath(workdir, pv)
+		buf, err := os.ReadFile(path)
+		switch {
+		case err == nil && len(bytes.TrimSpace(buf)) == 0:
+			caches[pv.name] = cacheEntry{state: cacheEmpty}
+		case err == nil:
+			caches[pv.name] = cacheEntry{state: cacheOK, content: buf}
+		case os.IsNotExist(err):
+			caches[pv.name] = cacheEntry{state: cacheAbsent}
+		default:
+			caches[pv.name] = cacheEntry{state: cacheUnreadable, err: err}
 		}
 	}
 	return caches
@@ -319,6 +328,7 @@ type regenerator struct {
 	stopped          bool               // markers vanished from the template: stop managing
 	activated        bool               // controller API answered: the core runs the validated config
 	activationNote   string             // last "API not ready" note logged (dedupe)
+	providerHC       map[string]string  // provider name -> health-check URL from Shape A
 }
 
 // cycle regenerates, validates and (when changed) activates the config once,
@@ -475,6 +485,10 @@ func (r *regenerator) regenCycle() error {
 	if err != nil {
 		return fmt.Errorf("shape A: %w", err)
 	}
+	r.providerHC = make(map[string]string, len(providers))
+	for _, pv := range providers {
+		r.providerHC[pv.name] = pv.hcURL
+	}
 
 	// cheap change gate before the expensive work (cache re-read, remarshal,
 	// full regen compare): identical stats over every input plus a previous
@@ -485,7 +499,7 @@ func (r *regenerator) regenCycle() error {
 	}
 
 	caches := readCaches(r.opts.workdir, providers)
-	frag, plan := buildFragment(env, providers, caches, r.opts.outDir)
+	frag, plan := buildFragmentState(env, providers, caches, r.opts.outDir)
 	return r.applyFragment(tplBytes, current, snap, frag, plan)
 }
 
@@ -713,7 +727,7 @@ func (r *regenerator) selectionCycle() error {
 			continue
 		}
 		providers = append(providers, p)
-		status, perr := r.providerPool(p)
+		status, perr := r.providerPool(p, r.providerHC[p])
 		if perr != nil {
 			// API unavailable is not the same as a dead pool: no selection
 			// decision may be derived from a failed read. Keep the current
@@ -797,7 +811,7 @@ func effectivePoolStatus(observed, lastGood poolStatus, age, grace int) poolStat
 // providerPool reads one provider's pool status from the local API. A failed
 // read is an error, never a zero-alive pool: "API unavailable" must not make
 // the controller treat live servers as dead.
-func (r *regenerator) providerPool(provider string) (poolStatus, error) {
+func (r *regenerator) providerPool(provider, hcURL string) (poolStatus, error) {
 	buf, err := r.apiGet("/providers/proxies/" + urlPathEscape(provider))
 	if err != nil {
 		return poolStatus{}, fmt.Errorf("provider %s status is unreadable (API unavailable): %w", provider, err)
@@ -806,7 +820,10 @@ func (r *regenerator) providerPool(provider string) (poolStatus, error) {
 	if err := jsonUnmarshal(buf, &info); err != nil {
 		return poolStatus{}, fmt.Errorf("provider %s status payload: %w", provider, err)
 	}
-	return poolFromAPI(info), nil
+	if hcURL == "" {
+		hcURL = info.TestURL // API fallback if Shape A carried no health-check URL
+	}
+	return poolFromAPI(info, hcURL), nil
 }
 
 // logPoolReadFailure deduplicates the "provider status unavailable" note the

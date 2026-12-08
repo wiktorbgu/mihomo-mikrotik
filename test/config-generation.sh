@@ -277,14 +277,19 @@ for key, rules in sub_rules.items():
             target = parts[2]
         assert target in valid, f"unresolved target {target} in sub-rule {key}: {rule}"
 
-# imported group + exact provider-subset semantics
+# imported group + authored-order semantics: server refs are inline
+# filtered groups, not a group-level use/filter that reorders proxies
 assert "SUB1 PROXY" in groups, sorted(groups)
 assert "SUB1 Auto select" in groups, sorted(groups)
 inner = groups["SUB1 Auto select"]
-assert inner["use"] == ["SUB1"], inner
-assert inner["filter"] == "^(?:SUB1-One|SUB1-Two)\\z", inner  # exact referenced subset
+assert inner["proxies"] == ["SUB1 SUB1-One", "SUB1 SUB1-Two"], inner
+assert "use" not in inner and "filter" not in inner, inner
 outer = groups["SUB1 PROXY"]
-assert "SUB1 Auto select" in outer["proxies"] and "DIRECT" in outer["proxies"], outer
+assert outer["proxies"] == ["SUB1 Auto select", "DIRECT"], outer
+for server in ("SUB1-One", "SUB1-Two"):
+    sg = groups["SUB1 " + server]
+    assert sg["use"] == ["SUB1"], sg
+    assert sg["filter"] == "^(?:" + server + ")\\z", sg
 
 # template sections preserved
 for name in ("SELECTOR", "AUTO", "FALLBACK", "MANUAL", "LOADBALANCE", "QUIC UDP 443"):
@@ -341,6 +346,7 @@ assert "SUB1 SUB1-One" in groups, sorted(groups)                          # per-
 server_group = groups["SUB1 SUB1-One"]
 assert server_group["use"] == ["SUB1"], server_group
 assert server_group["filter"] == "^(?:SUB1-One)\\z", server_group
+assert groups["SUB1 PROXY"]["proxies"] == ["SUB1 SUB1-One"], groups["SUB1 PROXY"]
 assert "DOMAIN,server.test,SUB1 SUB1-One" in cfg["sub-rules"]["SUB1"], cfg["sub-rules"]["SUB1"]
 assert "RULE-SET,SUB1 ads,REJECT" in cfg["sub-rules"]["SUB1"]
 print("ok: rule-provider namespace and per-server filtered group")
@@ -396,16 +402,23 @@ import sys, yaml
 
 cfg = yaml.safe_load(open(sys.argv[1]))
 groups = {g["name"]: g for g in cfg["proxy-groups"]}
-expected = {
-    "SUB1 🇪🇺 EU": "^(?:Finland|Germany)\\z",
-    "SUB1 🇯🇵 JP": "^(?:Japan)\\z",
-    "SUB1 🚀 节点选择": "^(?:Finland|Germany|Japan)\\z",
-    "SUB1 Japan": "^(?:Japan)\\z",
+expected_proxies = {
+    "SUB1 🇪🇺 EU": ["SUB1 Finland", "SUB1 Germany"],
+    "SUB1 🇯🇵 JP": ["SUB1 Japan"],
+    "SUB1 🚀 节点选择": ["SUB1 Finland", "SUB1 Germany", "SUB1 Japan"],
 }
-for name, filt in expected.items():
+for name, proxies_ in expected_proxies.items():
     assert name in groups, (name, sorted(groups))
-    assert groups[name]["use"] == ["SUB1"], groups[name]
-    assert groups[name]["filter"] == filt, (name, groups[name])
+    assert groups[name]["proxies"] == proxies_, (name, groups[name])
+    assert "use" not in groups[name] and "filter" not in groups[name], groups[name]
+for server, filt in {
+    "SUB1 Finland": "^(?:Finland)\\z",
+    "SUB1 Germany": "^(?:Germany)\\z",
+    "SUB1 Japan": "^(?:Japan)\\z",
+}.items():
+    assert server in groups, (server, sorted(groups))
+    assert groups[server]["use"] == ["SUB1"], groups[server]
+    assert groups[server]["filter"] == filt, groups[server]
 sub = cfg["sub-rules"]["SUB1"]
 for rule in (
     "DOMAIN,eu.example,SUB1 🇪🇺 EU",
@@ -414,12 +427,8 @@ for rule in (
     "MATCH,SUB1 🚀 节点选择",
 ):
     assert rule in sub, (rule, sub)
-# every provider-backed imported group carries an explicit subset filter
-for name, g in groups.items():
-    if name.startswith("SUB1 ") and g.get("use") == ["SUB1"]:
-        assert g.get("filter"), (name, g)
 assert "SUB1" not in groups, sorted(groups)
-print("ok: 3x-ui-shaped multi-group subscription keeps exact server subsets")
+print("ok: 3x-ui-shaped multi-group subscription keeps authored proxy order and exact subsets")
 EOF
 
 # restore fixture sub1
@@ -920,9 +929,11 @@ boot_previous() { # (mask-mode, default real)
   rm -rf /work && mkdir -p /work/etc/mihomo/proxies /work/etc/mihomo/.subpolicy/lastgood
   printf 'sentinel: previous-boot\n' > /previous-sentinel
   cp /previous-sentinel /work/etc/mihomo/default_config.yaml
-  printf 'retained-good-A\n' > /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml
   # a real provider cache makes the helper produce a non-empty retention plan
   sub1_url=$(printf '%s\n' "$PROVIDERS_BLOCK" | sed -n '/^  SUB1:/,/^  SUB2:/{s/^    url: "\(.*\)"/\1/p}')
+  url_hash=$(printf '%s' "$sub1_url" | sha256sum | cut -c1-12)
+  LASTGOOD_FILE="/work/etc/mihomo/.subpolicy/lastgood/SUB1-$url_hash.yaml"
+  printf 'retained-good-A\n' > "$LASTGOOD_FILE"
   cache_path="/work/etc/mihomo/proxies/$(printf '%s' "$sub1_url" | md5sum | cut -d' ' -f1)"
   cat > "$cache_path" <<'CACHE'
 proxies:
@@ -951,7 +962,7 @@ grep -q 'MATCH,ROUTING' "$CONFIG_OUT" \
 # boot's content because the core API has not answered in this probe
 [ -f /work/etc/mihomo/.subpolicy/retention-plan.json ] \
   || { ls -la /work/etc/mihomo/.subpolicy /work/etc/mihomo/proxies 2>&1; cat /boot.log; fail "healthy boot must persist the deferred retention plan"; }
-cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+cmp "$LASTGOOD_FILE" <(printf 'retained-good-A\n') \
   || fail "healthy boot must not advance last-good before controller activation"
 echo "ok: final config validation on the healthy import path (plan deferred, last-good untouched)"
 
@@ -960,7 +971,7 @@ rc=0; boot_previous || rc=$?
 [ "$rc" = "0" ] || fail "validation failure with a previous config must restore, not exit (rc=$rc)"
 cmp /previous-sentinel "$CONFIG_OUT" \
   || fail "validation failure must restore the previous config bytes"
-cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+cmp "$LASTGOOD_FILE" <(printf 'retained-good-A\n') \
   || fail "final-validation rejection must leave the previous last-good untouched"
 [ ! -e /work/etc/mihomo/.subpolicy/retention-plan.json ] \
   || fail "final-validation rejection must discard the deferred retention plan"
@@ -1009,7 +1020,7 @@ wait "$API_PID" 2>/dev/null
 [ ! -e /plan-at-watch ] || { ls -la /work/etc/mihomo/.subpolicy; grep -n 'retention plan' /boot.log; fail "F3: retention plan still present when the watcher started"; }
 [ ! -e /work/etc/mihomo/.subpolicy/retention-plan.json ] \
   || fail "F3: default-block substitution must remove the retention plan"
-cmp /work/etc/mihomo/.subpolicy/lastgood/SUB1.yaml <(printf 'retained-good-A\n') \
+cmp "$LASTGOOD_FILE" <(printf 'retained-good-A\n') \
   || fail "F3: no last-good may be committed for a default-block config"
 grep -q 'discarded the deferred retention plan because no policy block was activated' /boot.log \
   || fail "F3: plan discard must be logged"

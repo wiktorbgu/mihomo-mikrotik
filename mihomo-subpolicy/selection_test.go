@@ -339,3 +339,48 @@ func TestSelectionStateRoundtripAndCorruption(t *testing.T) {
 		t.Fatal("temp file must not survive a successful save")
 	}
 }
+
+// P1-4: per-URL extra health-check state wins over aggregate fields; missing
+// extra falls back to aggregate; different URLs are independent.
+func TestPoolFromAPIUsesPerURLHealthCheck(t *testing.T) {
+	const hc1 = "https://hc.example/one"
+	const hc2 = "https://hc.example/two"
+	p := apiProvider{Name: "SUB1", Proxies: []apiProxy{
+		{
+			Name: "dead-extra", Alive: true, History: []delayRecord{{Delay: 10}},
+			Extra: map[string]apiProxyState{hc1: {Alive: false}},
+		},
+		{
+			Name: "extra-wins", Alive: true, History: []delayRecord{{Delay: 10}},
+			Extra: map[string]apiProxyState{hc1: {Alive: true, History: []delayRecord{{Delay: 80}}}},
+		},
+		{
+			Name: "aggregate-fallback", Alive: true, History: []delayRecord{{Delay: 5}},
+		},
+		{
+			Name: "other-url", Alive: true, History: []delayRecord{{Delay: 7}},
+			Extra: map[string]apiProxyState{
+				hc1: {Alive: false},
+				hc2: {Alive: true, History: []delayRecord{{Delay: 3}}},
+			},
+		},
+	}}
+	st := poolFromAPI(p, hc1)
+	if st.Alive != 2 || st.Best != 5 {
+		t.Fatalf("hc1 pool = %+v, want 2 alive best 5 (extra wins, fallback 5)", st)
+	}
+	st = poolFromAPI(p, hc2)
+	if st.Alive != 4 || st.Best != 3 {
+		t.Fatalf("hc2 pool = %+v, want 4 alive best 3 (missing extra falls back)", st)
+	}
+	onlyDeadExtra := apiProvider{Name: "SUB1", Proxies: []apiProxy{{
+		Name: "x", Alive: true, History: []delayRecord{{Delay: 10}},
+		Extra: map[string]apiProxyState{hc1: {Alive: false}},
+	}}}
+	if st := poolFromAPI(onlyDeadExtra, hc1); st.Alive != 0 {
+		t.Fatalf("extra dead must override aggregate alive: %+v", st)
+	}
+	if _, _, ok := autoChoice([]poolStatus{poolFromAPI(onlyDeadExtra, hc1)}); ok {
+		t.Fatal("a pool with only extra-dead proxies must not be eligible")
+	}
+}

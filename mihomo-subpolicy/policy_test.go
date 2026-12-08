@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -95,10 +96,15 @@ rule-providers:
     interval: 86400
 `
 
+const (
+	testSUB1URL = "https://panel.example.com/sub1"
+	testSUB2URL = "https://provider.example.com/sub2"
+)
+
 func providers2() []httpProvider {
 	return []httpProvider{
-		{name: "SUB1", url: "https://panel.example.com/sub1"},
-		{name: "SUB2", url: "https://provider.example.com/sub2"},
+		{name: "SUB1", url: testSUB1URL},
+		{name: "SUB2", url: testSUB2URL},
 	}
 }
 
@@ -155,7 +161,7 @@ func TestRemapShapes(t *testing.T) {
 	// provider-backed but must keep the exact referenced subset via filter.
 	// A separate filtered group appears only when a rule targets a server
 	// directly.
-	p2, err := e.buildPolicy("SUB1", mustParseSub(t,
+	p2, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t,
 		"proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,allow.test,Finland\n"))
 	if err != nil {
 		t.Fatalf("buildPolicy(server target): %v", err)
@@ -171,20 +177,27 @@ func TestRemapShapes(t *testing.T) {
 		!strings.Contains(p2.groups[0], "      - SUB1") {
 		t.Fatalf("direct server target must use a filtered provider group:\n%s", p2.groups[0])
 	}
-	if len(p.groups) != 2 {
-		t.Fatalf("expected two imported groups, got:\n%s", strings.Join(p.groups, "\n---\n"))
+	if len(p.groups) != 4 {
+		t.Fatalf("expected two server groups and two imported groups, got:\n%s", strings.Join(p.groups, "\n---\n"))
 	}
-	if !strings.Contains(p.groups[0], `"SUB1 Auto select"`) || !strings.Contains(p.groups[0], "      - SUB1") {
-		t.Fatalf("inner group must be namespaced and provider-backed:\n%s", p.groups[0])
+	if !strings.Contains(p.groups[0], `"SUB1 Finland"`) || !strings.Contains(p.groups[0], `filter: "^(?:Finland)\\z"`) {
+		t.Fatalf("Finland server group wrong:\n%s", p.groups[0])
 	}
-	if !strings.Contains(p.groups[0], `    filter: "^(?:Finland|Germany)\\z"`) {
-		t.Fatalf("inner group must preserve its exact server subset:\n%s", p.groups[0])
+	if !strings.Contains(p.groups[1], `"SUB1 Germany"`) || !strings.Contains(p.groups[1], `filter: "^(?:Germany)\\z"`) {
+		t.Fatalf("Germany server group wrong:\n%s", p.groups[1])
 	}
-	if strings.Contains(p.groups[0], "proxies:") {
-		t.Fatalf("server subset must not be expanded to the whole pool:\n%s", p.groups[0])
+	inner := p.groups[2]
+	if !strings.Contains(inner, `"SUB1 Auto select"`) || !strings.Contains(inner, "    proxies:") {
+		t.Fatalf("inner group must list its proxies:\n%s", inner)
 	}
-	if !strings.Contains(p.groups[1], `"SUB1 PROXY"`) || !strings.Contains(p.groups[1], `"SUB1 Auto select"`) || !strings.Contains(p.groups[1], "      - \"DIRECT\"") {
-		t.Fatalf("outer group must reference inner group and DIRECT:\n%s", p.groups[1])
+	if strings.Index(inner, `      - "SUB1 Finland"`) > strings.Index(inner, `      - "SUB1 Germany"`) {
+		t.Fatalf("inner group must keep authored server order:\n%s", inner)
+	}
+	if strings.Contains(inner, "use:") || strings.Contains(inner, "filter:") {
+		t.Fatalf("inner group must not use a group-level provider filter:\n%s", inner)
+	}
+	if !strings.Contains(p.groups[3], `"SUB1 PROXY"`) || !strings.Contains(p.groups[3], `"SUB1 Auto select"`) || !strings.Contains(p.groups[3], "      - \"DIRECT\"") {
+		t.Fatalf("outer group must reference inner group and DIRECT:\n%s", p.groups[3])
 	}
 	if len(p.ruleProviders) != 1 {
 		t.Fatalf("expected one imported rule-provider, got %d", len(p.ruleProviders))
@@ -232,24 +245,51 @@ rules:
 	if strings.Join(p.resolvedRules, "|") != strings.Join(wantRules, "|") {
 		t.Fatalf("rule targets must point at the filtered groups:\n got: %v\nwant: %v", p.resolvedRules, wantRules)
 	}
-	groups := strings.Join(p.groups, "\n---\n")
+	groups := strings.Join(p.groups, "\n")
 	for _, want := range []string{
-		`"SUB1 EU"`,
-		`    filter: "^(?:Finland|Germany)\\z"`,
-		`"SUB1 JP"`,
-		`    filter: "^(?:Japan)\\z"`,
+		`"SUB1 Finland"`,
+		`filter: "^(?:Finland)\\z"`,
+		`"SUB1 Germany"`,
+		`filter: "^(?:Germany)\\z"`,
 		`"SUB1 Japan"`,
-		`    filter: "^(?:Japan)\\z"`,
+		`filter: "^(?:Japan)\\z"`,
 	} {
 		if !strings.Contains(groups, want) {
 			t.Fatalf("missing %q in generated groups:\n%s", want, groups)
 		}
 	}
-	// The only group that may legitimately name all three servers is the
-	// per-server group filter for Japan; no imported multi-server group may
-	// have been widened to the whole pool.
-	if strings.Contains(groups, "Finland|Germany|Japan") {
-		t.Fatalf("a group was widened to the whole pool:\n%s", groups)
+	var parsed struct {
+		Groups []map[string]any `yaml:"proxy-groups"`
+	}
+	if err := yaml.Unmarshal([]byte("proxy-groups:\n"+groups+"\n"), &parsed); err != nil {
+		t.Fatalf("generated groups must parse: %v\n%s", err, groups)
+	}
+	byName := map[string]map[string]any{}
+	for _, g := range parsed.Groups {
+		byName[g["name"].(string)] = g
+	}
+	for name, want := range map[string][]string{
+		"SUB1 EU": {"SUB1 Finland", "SUB1 Germany"},
+		"SUB1 JP": {"SUB1 Japan"},
+	} {
+		g := byName[name]
+		if g == nil {
+			t.Fatalf("missing group %q in %v", name, byName)
+		}
+		raw, _ := g["proxies"].([]any)
+		var got []string
+		for _, v := range raw {
+			got = append(got, v.(string))
+		}
+		if strings.Join(got, "|") != strings.Join(want, "|") {
+			t.Fatalf("group %q proxy order = %v, want %v", name, got, want)
+		}
+		if _, ok := g["use"]; ok {
+			t.Fatalf("group %q must not use group-level provider use", name)
+		}
+		if _, ok := g["filter"]; ok {
+			t.Fatalf("group %q must not use group-level filter", name)
+		}
 	}
 	if strings.Contains(groups, "  - name: \"SUB1\"\n") {
 		t.Fatalf("a whole-pool group must not be generated:\n%s", groups)
@@ -400,6 +440,8 @@ func TestInvalidPoliciesRejected(t *testing.T) {
 		{"file rule provider", "rules:\n  - RULE-SET,local,REJECT\nrule-providers:\n  local:\n    behavior: domain\n    type: file\n    path: ./rules/x.yaml\n"},
 		{"provider missing", "rules:\n  - RULE-SET,nope,REJECT\n"},
 		{"unknown group ref", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [GHOST]}\nrules:\n  - MATCH,PROXY\n"},
+		{"include-all-proxies", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: true}\nrules:\n  - MATCH,PROXY\n"},
+		{"include-all-providers", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-providers: true}\nrules:\n  - MATCH,PROXY\n"},
 		{"empty group", "proxy-groups:\n  - {name: PROXY, type: select}\nrules:\n  - MATCH,PROXY\n"},
 	}
 	for _, tc := range cases {
@@ -536,16 +578,16 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 		t.Fatalf("working policy must activate: %v", frag1.active)
 	}
 	// a fresh mapping is only a candidate until the caller commits the plan
-	if _, ok := retainedLastGood(state, "SUB1"); ok {
+	if _, ok := retainedLastGood(state, "SUB1", testSUB1URL); ok {
 		t.Fatal("retention must not be written before the activation commit")
 	}
 	plan1.commit()
-	retained, ok := retainedLastGood(state, "SUB1")
+	retained, ok := retainedLastGood(state, "SUB1", testSUB1URL)
 	if !ok || !bytes.Equal(retained, []byte(sub1Doc)) {
 		t.Fatal("a committed policy must retain its content for the provider")
 	}
 
-	badFresh := "rules:\n  - DOMAIN,x.test,NOSUCH\n"
+	badFresh := "proxies:\n  - {name: Finland, type: vless}\n  - {name: Germany, type: vless}\nrules:\n  - DOMAIN,x.test,NOSUCH\n"
 
 	// fresh content parses but its policy cannot be mapped -> last good kept
 	frag2, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
@@ -578,7 +620,7 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 	}
 
 	// failed cycles never touch the retained content
-	retained2, ok := retainedLastGood(state, "SUB1")
+	retained2, ok := retainedLastGood(state, "SUB1", testSUB1URL)
 	if !ok || !bytes.Equal(retained2, []byte(sub1Doc)) {
 		t.Fatal("failures must not modify the retained content")
 	}
@@ -591,7 +633,7 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 		t.Fatalf("fresh good content must activate: %v", frag6.active)
 	}
 	plan6.commit()
-	if retained3, ok := retainedLastGood(state, "SUB1"); !ok || !bytes.Equal(retained3, []byte(good2)) {
+	if retained3, ok := retainedLastGood(state, "SUB1", testSUB1URL); !ok || !bytes.Equal(retained3, []byte(good2)) {
 		t.Fatal("the refreshed content must be retained")
 	}
 	frag7, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
@@ -607,7 +649,7 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 	if fragActive(frag4, "SUB1") || frag4.block != emitDefaultBlock() {
 		t.Fatalf("legitimate rules removal must drop the option despite retention: %v", frag4.active)
 	}
-	if _, ok := retainedLastGood(state, "SUB1"); ok {
+	if _, ok := retainedLastGood(state, "SUB1", testSUB1URL); ok {
 		t.Fatal("a confirmed rules removal must purge the retained content immediately")
 	}
 	frag8, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(badFresh)}, state)
@@ -1049,5 +1091,179 @@ proxies:
 	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
 		!strings.Contains(err.Error(), "name collision with local template group") {
 		t.Fatalf("a subscription server colliding with a local proxy must reject the policy, got %v", err)
+	}
+}
+
+// P1-2: retained content is re-mapped against its own old server names. If
+// the current provider renamed those servers, the retained policy must not be
+// activated (its filtered groups would match nothing and silently fall back).
+func TestRetainedPolicyRejectedWhenServersRenamed(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	providers := providers2()
+	state := t.TempDir()
+	retainedDoc := "proxies:\n  - {name: Finland, type: vless}\nproxy-groups:\n  - {name: PROXY, type: select, proxies: [Finland]}\nrules:\n  - MATCH,PROXY\n"
+	frag1, plan := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(retainedDoc)}, state)
+	if !fragActive(frag1, "SUB1") {
+		t.Fatal("retained fixture must map")
+	}
+	plan.commit()
+
+	renamed := "proxies:\n  - {name: Finland-01, type: vless}\nrules:\n  - DOMAIN,x.test,NOSUCH\n"
+	frag2, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(renamed)}, state)
+	if fragActive(frag2, "SUB1") || frag2.block != emitDefaultBlock() {
+		t.Fatalf("retained policy with missing servers must not activate: %v\n%s", frag2.active, frag2.groups)
+	}
+	found := false
+	for _, n := range frag2.notes {
+		if strings.Contains(n, "retained policy references servers missing from the current provider (Finland); not using it") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing-server rejection must be distinct: %v", frag2.notes)
+	}
+	if strings.Contains(frag2.groups, "SUB1 Finland") {
+		t.Fatalf("no filtered group for a missing server may remain:\n%s", frag2.groups)
+	}
+
+	stillThere := "proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,x.test,NOSUCH\n"
+	frag3, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(stillThere)}, state)
+	if !fragActive(frag3, "SUB1") || frag3.digest() != frag1.digest() {
+		t.Fatalf("retained policy must be used while its servers still exist: %v", frag3.active)
+	}
+}
+
+// P1-3: cache absence/empty/unreadable is temporary unavailability and uses
+// last-good; only present-and-parseable content without rules purges it.
+func TestCacheUnavailableUsesRetained(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	providers := providers2()
+	state := t.TempDir()
+	good := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
+	frag1, plan := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(good)}, state)
+	if !fragActive(frag1, "SUB1") {
+		t.Fatal("fixture must activate")
+	}
+	plan.commit()
+
+	cases := []struct {
+		name  string
+		cache map[string]cacheEntry
+		note  string
+	}{
+		{"missing", map[string]cacheEntry{}, "no fetched cache for provider SUB1 yet; kept the last working policy"},
+		{"empty", map[string]cacheEntry{"SUB1": {state: cacheEmpty}}, "cache is empty; kept the last working policy"},
+		{"unreadable", map[string]cacheEntry{"SUB1": {state: cacheUnreadable, err: errors.New("denied")}}, "cache is unreadable: denied; kept the last working policy"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frag, _ := buildFragmentState(env, providers, tc.cache, state)
+			if !fragActive(frag, "SUB1") || frag.digest() != frag1.digest() {
+				t.Fatalf("cache %s must use retained policy, got %v", tc.name, frag.active)
+			}
+			found := false
+			for _, n := range frag.notes {
+				if strings.Contains(n, tc.note) {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("cache %s note missing:\n%v", tc.name, frag.notes)
+			}
+		})
+	}
+
+	// first boot with no cache and no retention stays empty
+	freshState := t.TempDir()
+	fragEmpty, _ := buildFragmentState(env, providers, map[string]cacheEntry{}, freshState)
+	if fragActive(fragEmpty, "SUB1") || fragEmpty.block != emitDefaultBlock() {
+		t.Fatalf("first boot without cache must stay Shape A: %v", fragEmpty.active)
+	}
+
+	// present-and-parseable without rules is confirmed removal and purges
+	fragRemoved, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte("proxies:\n  - {name: Finland, type: vless}\n")}, state)
+	if fragActive(fragRemoved, "SUB1") {
+		t.Fatal("rules removal must drop the policy")
+	}
+	if _, ok := retainedLastGood(state, "SUB1", testSUB1URL); ok {
+		t.Fatal("rules removal must purge retained content")
+	}
+}
+
+// P2-2: last-good files are bound to the provider URL, not just its name.
+func TestRetentionIsBoundToProviderURL(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	state := t.TempDir()
+	pvA := httpProvider{name: "SUB1", url: "https://a.example/sub"}
+	pvB := httpProvider{name: "SUB1", url: "https://b.example/sub"}
+	good := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
+	_, planA := buildFragment(env, []httpProvider{pvA}, map[string][]byte{"SUB1": []byte(good)}, state)
+	if planA.content["SUB1"].URLHash != providerURLHash(pvA.url) {
+		t.Fatal("plan must store the provider URL hash")
+	}
+	planA.commit()
+	if _, ok := retainedLastGood(state, "SUB1", pvA.url); !ok {
+		t.Fatal("retained content for URL A must exist")
+	}
+
+	bad := "proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,x.test,NOSUCH\n"
+	fragB, _ := buildFragment(env, []httpProvider{pvB}, map[string][]byte{"SUB1": []byte(bad)}, state)
+	if fragActive(fragB, "SUB1") {
+		t.Fatal("a foreign URL's retained policy must not activate")
+	}
+	if _, ok := retainedLastGood(state, "SUB1", pvA.url); ok {
+		t.Fatal("stale URL A retention must be purged")
+	}
+	if _, ok := retainedLastGood(state, "SUB1", pvB.url); ok {
+		t.Fatal("URL B has no retention")
+	}
+	matches, _ := filepath.Glob(filepath.Join(state, lastGoodDirName, "SUB1-*.yaml"))
+	if len(matches) != 0 {
+		t.Fatalf("no stale last-good variants may remain: %v", matches)
+	}
+}
+
+// P1-4: Shape A provider blocks carry the effective per-provider
+// health-check URL (including per-provider overrides).
+func TestHTTPProvidersCarryHealthCheckURL(t *testing.T) {
+	base := `
+proxy-providers:
+  SUB1:
+    type: http
+    url: https://a.example/sub
+    health-check:
+      enable: true
+      url: https://hc.example/one
+  SUB2:
+    type: http
+    url: https://b.example/sub
+    health-check:
+      enable: true
+      url: https://hc.example/two
+`
+	providers, err := httpProvidersFromBase([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, pv := range providers {
+		got[pv.name] = pv.hcURL
+	}
+	if got["SUB1"] != "https://hc.example/one" || got["SUB2"] != "https://hc.example/two" {
+		t.Fatalf("provider health-check URLs = %v", got)
+	}
+}
+
+// P2-1: empty-fallback is a supported group parameter; include-all variants
+// cannot be reproduced and are rejected (covered in TestInvalidPoliciesRejected).
+func TestGroupEmptyFallbackRendered(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	doc := "proxy-groups:\n  - name: PROXY\n    type: fallback\n    proxies: [DIRECT]\n    empty-fallback: COMPATIBLE\nrules:\n  - MATCH,PROXY\n"
+	p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc))
+	if err != nil {
+		t.Fatalf("buildPolicy: %v", err)
+	}
+	if len(p.groups) != 1 || !strings.Contains(p.groups[0], "empty-fallback: \"COMPATIBLE\"") {
+		t.Fatalf("empty-fallback must be rendered:\n%s", strings.Join(p.groups, "\n---\n"))
 	}
 }

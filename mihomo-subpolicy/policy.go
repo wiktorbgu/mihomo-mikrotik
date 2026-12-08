@@ -61,7 +61,7 @@ var groupKeptFields = []string{
 	"icon", "filter", "exclude-filter", "exclude-type", "include-type",
 	"strategy", "tolerance", "lazy", "url", "interval", "timeout",
 	"max-failed-times", "expected-status", "disable-udp", "hidden",
-	"extra-intervals", "expected",
+	"extra-intervals", "expected", "empty-fallback",
 }
 
 // rpKeptFields are rule-provider options copied verbatim into the import.
@@ -86,9 +86,10 @@ type baseConfig struct {
 
 // httpProvider is a subscription-shaped provider from the generated config.
 type httpProvider struct {
-	name string
-	url  string
-	path string // explicit cache path override, same semantics as Mihomo
+	name  string
+	url   string
+	path  string // explicit cache path override, same semantics as Mihomo
+	hcURL string // provider health-check URL (per-provider override included)
 }
 
 // envInfo is the name universe imported policies must fit into.
@@ -162,6 +163,11 @@ func httpProvidersFromBase(buf []byte) ([]httpProvider, error) {
 		hp := httpProvider{name: name, url: url}
 		if path, ok := pv["path"].(string); ok && path != "" {
 			hp.path = path
+		}
+		if hc, ok := pv["health-check"].(map[string]any); ok {
+			if u, ok := hc["url"].(string); ok {
+				hp.hcURL = u
+			}
 		}
 		out = append(out, hp)
 	}
@@ -243,6 +249,8 @@ type policy struct {
 	groups               []string
 	ruleProviders        []rpOut
 	ruleProviderNames    map[string]string // original rule-provider name -> namespaced name
+	serverGroups         map[string]string // server -> deterministic filtered group name
+	serverRefs           map[string]bool   // subscription server names referenced by this policy
 	visitedGroups        map[string]bool
 	usedRPPaths          map[string]bool
 	hasRuleProviderRules bool
@@ -258,7 +266,6 @@ type extractor struct {
 	env                    *envInfo
 	takenGroupNames        map[string]bool
 	takenRuleProviderNames map[string]bool
-	serverGroups           map[string]string // provider\x00server -> deterministic filtered group name
 }
 
 func newExtractor(env *envInfo) *extractor {
@@ -278,7 +285,6 @@ func newExtractor(env *envInfo) *extractor {
 		env:                    env,
 		takenGroupNames:        groups,
 		takenRuleProviderNames: rps,
-		serverGroups:           map[string]string{},
 	}
 }
 
@@ -342,8 +348,10 @@ func providerFilterField(field string) bool {
 // is shared by every rule and rule-provider in this policy that targets the
 // same server.
 func (e *extractor) serverGroup(p *policy, server string) (string, error) {
-	key := p.provider + "\x00" + server
-	if name, ok := e.serverGroups[key]; ok {
+	if p.serverGroups == nil {
+		p.serverGroups = map[string]string{}
+	}
+	if name, ok := p.serverGroups[server]; ok {
 		return name, nil
 	}
 	base := p.provider + " " + server
@@ -366,7 +374,7 @@ func (e *extractor) serverGroup(p *policy, server string) (string, error) {
 		"    filter: " + yamlString(filter),
 	}
 	p.groups = append(p.groups, strings.Join(entry, "\n"))
-	e.serverGroups[key] = name
+	p.serverGroups[server] = name
 	return name, nil
 }
 
@@ -417,6 +425,7 @@ func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 		// a rule routes directly at one server of this subscription: target a
 		// deterministic filtered group holding exactly that server instead of
 		// widening the rule to the whole subscription pool.
+		p.serverRefs[t] = true
 		return e.serverGroup(p, t)
 	}
 	return "", fmt.Errorf("target %q is neither builtin, nor local, nor part of subscription %s", t, p.provider)
@@ -505,9 +514,11 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 	if _, ok := def["use"]; ok {
 		return fmt.Errorf("group %q references proxy-providers (use); imported policies cannot deliver provider files", origName)
 	}
-	if v, ok := def["include-all"]; ok {
-		if b, _ := v.(bool); b {
-			return fmt.Errorf("group %q uses include-all, which would pull internal adapters into the imported policy", origName)
+	for _, field := range []string{"include-all", "include-all-proxies", "include-all-providers"} {
+		if v, ok := def[field]; ok {
+			if b, _ := v.(bool); b {
+				return fmt.Errorf("group %q uses %s, which cannot be reproduced from the subscription alone", origName, field)
+			}
 		}
 	}
 	p.visitedGroups[origName] = true
@@ -517,8 +528,7 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 
 	rawProxies, _ := def["proxies"].([]any)
 	kept := []string{}
-	var servers []string
-	seenServers := map[string]bool{}
+	hasServerRefs := false
 	for _, raw := range rawProxies {
 		item := fmt.Sprintf("%v", raw)
 		switch {
@@ -540,38 +550,31 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 				continue
 			}
 			if p.sub.proxyNames[item] {
-				// Preserve the exact server subset through the provider with a
-				// whole-name filter instead of widening the group to the pool.
-				if !seenServers[item] {
-					seenServers[item] = true
-					servers = append(servers, item)
+				// Preserve the authored position: the server is represented by
+				// its own filtered provider group, listed inline in proxies.
+				p.serverRefs[item] = true
+				name, err := e.serverGroup(p, item)
+				if err != nil {
+					return fmt.Errorf("group %q: %w", origName, err)
 				}
+				kept = append(kept, name)
+				hasServerRefs = true
 				continue
 			}
 			return fmt.Errorf("group %q references unknown name %q", origName, item)
 		}
 	}
-	if len(kept) == 0 && len(servers) == 0 {
+	if len(kept) == 0 {
 		return fmt.Errorf("group %q has no proxies", origName)
 	}
 
-	lines := []string{"  - name: " + yamlString(ns), "    type: " + typ}
-	if len(kept) > 0 {
-		lines = append(lines, "    proxies:")
-		for _, name := range kept {
-			lines = append(lines, "      - "+yamlString(name))
-		}
-	}
-	if len(servers) > 0 {
-		filter, err := subsetFilter(servers)
-		if err != nil {
-			return fmt.Errorf("group %q: %w", origName, err)
-		}
-		lines = append(lines, "    use:", "      - "+p.provider, "    filter: "+yamlString(filter))
+	lines := []string{"  - name: " + yamlString(ns), "    type: " + typ, "    proxies:"}
+	for _, name := range kept {
+		lines = append(lines, "      - "+yamlString(name))
 	}
 	for _, field := range groupKeptFields {
-		if len(servers) > 0 && providerFilterField(field) {
-			continue // the synthesized exact subset filter governs the provider
+		if hasServerRefs && providerFilterField(field) {
+			continue // server refs are filtered groups; no group-level provider filter
 		}
 		if v, ok := def[field]; ok && v != nil {
 			lines = append(lines, yamlFieldLines(4, field, v)...)
@@ -688,6 +691,8 @@ func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, er
 		provider:          provider,
 		sub:               sub,
 		ruleProviderNames: map[string]string{},
+		serverGroups:      map[string]string{},
+		serverRefs:        map[string]bool{},
 		visitedGroups:     map[string]bool{},
 		usedRPPaths:       map[string]bool{},
 	}

@@ -484,7 +484,7 @@ func TestRegenRefusesEmptyFragment(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shape A: %v", err)
 	}
-	healthy, healthyPlan := buildFragment(env, providers, readCaches(wdir, providers), r.opts.outDir)
+	healthy, healthyPlan := buildFragmentState(env, providers, readCaches(wdir, providers), r.opts.outDir)
 	if strings.TrimSpace(healthy.block) == "" {
 		t.Fatalf("fixture must produce a healthy block: %q", healthy.block)
 	}
@@ -525,7 +525,7 @@ func TestRegenAfterRefusalResumesOnInputChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shape A: %v", err)
 	}
-	healthy, healthyPlan := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
+	healthy, healthyPlan := buildFragmentState(env, providers, readCaches(dir, providers), r.opts.outDir)
 	if err := r.applyFragment(tplBytes, []byte(current), snap, healthy, healthyPlan); err != nil {
 		t.Fatalf("healthy apply: %v", err)
 	}
@@ -662,7 +662,7 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 		t.Fatal("rejected first candidate must exit nonzero")
 	}
 	assertDefaultFragment(t, out)
-	if _, ok := retainedLastGood(out, "SUB1"); ok {
+	if _, ok := retainedLastGood(out, "SUB1", testSUB1URL); ok {
 		t.Fatal("a rejected first candidate must not retain anything")
 	}
 	if _, ok := loadRetentionPlan(out); ok {
@@ -671,17 +671,17 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 	if code := runBuildFixture(t, dir, tplPath, out, accept); code != 0 {
 		t.Fatalf("healthy build must succeed, got %d", code)
 	}
-	if _, ok := retainedLastGood(out, "SUB1"); ok {
+	if _, ok := retainedLastGood(out, "SUB1", testSUB1URL); ok {
 		t.Fatal("build must not advance last-good before controller activation")
 	}
 	planA := mustPlan(func(p retentionPlan) bool {
-		return string(p.content["SUB1"]) == goodA && len(p.purge) == 0
+		return string(p.content["SUB1"].Content) == goodA && len(p.purge) == 0
 	}, "A")
 	if validated := fileBytes(t, witness); !strings.Contains(validated, "MATCH,ROUTING") || !strings.Contains(validated, "sub-rules:") {
 		t.Fatalf("the validated candidate must be the composed dispatcher config:\n%s", validated)
 	}
 	planA.commit()
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+	if got, ok := retainedLastGood(out, "SUB1", testSUB1URL); !ok || string(got) != goodA {
 		t.Fatal("committing the validated plan must write A")
 	}
 
@@ -693,7 +693,7 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 		t.Fatal("rejected composed config must exit nonzero")
 	}
 	assertDefaultFragment(t, out)
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+	if got, ok := retainedLastGood(out, "SUB1", testSUB1URL); !ok || string(got) != goodA {
 		t.Fatalf("a rejected candidate must not replace the previous last-good content, got %q", got)
 	}
 	if _, ok := loadRetentionPlan(out); ok {
@@ -705,13 +705,13 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 		t.Fatalf("accepted B must succeed, got %d", code)
 	}
 	planB := mustPlan(func(p retentionPlan) bool {
-		return string(p.content["SUB1"]) == goodB
+		return string(p.content["SUB1"].Content) == goodB
 	}, "B")
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodA {
+	if got, ok := retainedLastGood(out, "SUB1", testSUB1URL); !ok || string(got) != goodA {
 		t.Fatal("B must remain deferred until activation evidence")
 	}
 	planB.commit()
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodB {
+	if got, ok := retainedLastGood(out, "SUB1", testSUB1URL); !ok || string(got) != goodB {
 		t.Fatal("the validated B content must become the new last-good content after commit")
 	}
 
@@ -723,18 +723,18 @@ func TestRunBuildRetainsOnlyAfterValidation(t *testing.T) {
 	planPurge := mustPlan(func(p retentionPlan) bool {
 		return len(p.content) == 0 && len(p.purge) == 1 && p.purge[0] == "SUB1"
 	}, "removal")
-	if got, ok := retainedLastGood(out, "SUB1"); !ok || string(got) != goodB {
+	if got, ok := retainedLastGood(out, "SUB1", testSUB1URL); !ok || string(got) != goodB {
 		t.Fatal("rules removal must not purge before activation evidence")
 	}
 	planPurge.commit()
-	if _, ok := retainedLastGood(out, "SUB1"); ok {
+	if _, ok := retainedLastGood(out, "SUB1", testSUB1URL); ok {
 		t.Fatal("committing the removal plan must purge the retained content")
 	}
 
 	// after the removal a fresh import error must keep nothing (no resurrection)
 	writeCache(t, cache, "rules:\n  - DOMAIN,x.test,NOSUCH\n")
 	runBuildFixture(t, dir, tplPath, out, accept)
-	if _, ok := retainedLastGood(out, "SUB1"); ok {
+	if _, ok := retainedLastGood(out, "SUB1", testSUB1URL); ok {
 		t.Fatal("a later import error must not resurrect the purged retention")
 	}
 	assertDefaultFragment(t, out)
@@ -803,7 +803,7 @@ func TestReloadFailureLeavesActiveConfigUntouched(t *testing.T) {
 	if got := fileBytes(t, cfgPath); got != previous {
 		t.Fatalf("failed reload must leave the active file byte-identical\n--- want ---\n%s\n--- got ---\n%s", previous, got)
 	}
-	if _, ok := retainedLastGood(opts.outDir, "SUB1"); ok {
+	if _, ok := retainedLastGood(opts.outDir, "SUB1", testSUB1URL); ok {
 		t.Fatal("failed activation must not commit retention")
 	}
 	for _, path := range putPaths {
@@ -823,7 +823,7 @@ func TestReloadFailureLeavesActiveConfigUntouched(t *testing.T) {
 	if string(stagedContent) != active {
 		t.Fatalf("PUT must have loaded exactly the bytes that become active\n--- staged ---\n%s\n--- active ---\n%s", stagedContent, active)
 	}
-	if _, ok := retainedLastGood(opts.outDir, "SUB1"); !ok {
+	if _, ok := retainedLastGood(opts.outDir, "SUB1", testSUB1URL); !ok {
 		t.Fatal("retention must be committed after successful activation")
 	}
 	if len(putPaths) < 2 || putPaths[len(putPaths)-1] == cfgPath {
@@ -1004,7 +1004,7 @@ func TestWatcherValidationRejectionKeepsRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 	outDir := filepath.Join(dir, ".subpolicy")
-	retainLastGood(outDir, "SUB1", []byte(goodA))
+	retainLastGood(outDir, "SUB1", providerURLHash(testSUB1URL), []byte(goodA))
 	reject := filepath.Join(dir, "reject-mihomo")
 	if err := os.WriteFile(reject, []byte("#!/bin/sh\necho 'synthetic rejection' >&2\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -1024,7 +1024,7 @@ func TestWatcherValidationRejectionKeepsRetention(t *testing.T) {
 	if got := fileBytes(t, cfgPath); got != previous {
 		t.Fatalf("rejected candidate must not touch the active config:\n%s", got)
 	}
-	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != goodA {
+	if got, ok := retainedLastGood(outDir, "SUB1", testSUB1URL); !ok || string(got) != goodA {
 		t.Fatalf("rejected candidate must not replace last-good A, got %q", got)
 	}
 	if _, err := os.Stat(cfgPath + ".subpolicy-tmp"); err == nil {
@@ -1050,7 +1050,7 @@ func TestWatchCommitsBootPlanOnlyAfterAPISuccess(t *testing.T) {
 	if _, ok := loadRetentionPlan(outDir); !ok {
 		t.Fatal("build must persist the deferred plan")
 	}
-	if _, ok := retainedLastGood(outDir, "SUB1"); ok {
+	if _, ok := retainedLastGood(outDir, "SUB1", testSUB1URL); ok {
 		t.Fatal("build must not commit last-good")
 	}
 	cfgPath := filepath.Join(dir, "config.yaml")
@@ -1085,7 +1085,7 @@ func TestWatchCommitsBootPlanOnlyAfterAPISuccess(t *testing.T) {
 	if err := r.cycle(); err != nil {
 		t.Fatalf("API-down cycle must be a quiet wait: %v", err)
 	}
-	if _, ok := retainedLastGood(outDir, "SUB1"); ok {
+	if _, ok := retainedLastGood(outDir, "SUB1", testSUB1URL); ok {
 		t.Fatal("last-good must not advance before the API answers")
 	}
 	if _, ok := loadRetentionPlan(outDir); !ok {
@@ -1096,7 +1096,7 @@ func TestWatchCommitsBootPlanOnlyAfterAPISuccess(t *testing.T) {
 	if err := r.cycle(); err != nil {
 		t.Fatalf("API-up cycle: %v", err)
 	}
-	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != good {
+	if got, ok := retainedLastGood(outDir, "SUB1", testSUB1URL); !ok || string(got) != good {
 		t.Fatal("the boot plan must commit on the first successful API read")
 	}
 	if _, ok := loadRetentionPlan(outDir); ok {
@@ -1153,7 +1153,7 @@ func TestEqualConfigWaitsForActivation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("shape A: %v", err)
 	}
-	frag, _ := buildFragment(env, providers, readCaches(dir, providers), r.opts.outDir)
+	frag, _ := buildFragmentState(env, providers, readCaches(dir, providers), r.opts.outDir)
 	generated, err := r.generate(tplBytes, frag)
 	if err != nil {
 		t.Fatal(err)
@@ -1161,13 +1161,13 @@ func TestEqualConfigWaitsForActivation(t *testing.T) {
 	if err := os.WriteFile(r.opts.configPath(), generated, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	plan := retentionPlan{stateDir: r.opts.outDir, content: map[string][]byte{"SUB1": []byte("candidate")}}
+	plan := retentionPlan{stateDir: r.opts.outDir, content: map[string]retentionEntry{"SUB1": {URLHash: providerURLHash(testSUB1URL), Content: []byte("candidate")}}}
 	snap := r.regenSnapshot(providers)
 
 	if err := r.applyFragment(tplBytes, generated, snap, frag, plan); err != nil {
 		t.Fatalf("pre-activation equal config: %v", err)
 	}
-	if _, ok := retainedLastGood(r.opts.outDir, "SUB1"); ok {
+	if _, ok := retainedLastGood(r.opts.outDir, "SUB1", testSUB1URL); ok {
 		t.Fatal("equal generated==current must not commit retention before activation")
 	}
 	if r.regenSettled {
@@ -1178,7 +1178,7 @@ func TestEqualConfigWaitsForActivation(t *testing.T) {
 	if err := r.applyFragment(tplBytes, generated, snap, frag, plan); err != nil {
 		t.Fatalf("post-activation equal config: %v", err)
 	}
-	if got, ok := retainedLastGood(r.opts.outDir, "SUB1"); !ok || string(got) != "candidate" {
+	if got, ok := retainedLastGood(r.opts.outDir, "SUB1", testSUB1URL); !ok || string(got) != "candidate" {
 		t.Fatal("post-activation equal config must renew retention")
 	}
 }
@@ -1321,7 +1321,7 @@ func TestWatchCommitsPlanWithHardcodedProvider(t *testing.T) {
 	if err := r.cycle(); err != nil {
 		t.Fatalf("hardcoded-provider watch cycle: %v", err)
 	}
-	if got, ok := retainedLastGood(outDir, "SUB1"); !ok || string(got) != good {
+	if got, ok := retainedLastGood(outDir, "SUB1", testSUB1URL); !ok || string(got) != good {
 		t.Fatal("the plan must commit after the API answers for hardcoded providers")
 	}
 }
@@ -1335,7 +1335,7 @@ func TestEnsureActivatedCommitFailureKeepsPlan(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stateDir, lastGoodDirName), []byte("not-a-dir"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	plan := retentionPlan{stateDir: stateDir, content: map[string][]byte{"SUB1": []byte("candidate")}}
+	plan := retentionPlan{stateDir: stateDir, content: map[string]retentionEntry{"SUB1": {URLHash: providerURLHash(testSUB1URL), Content: []byte("candidate")}}}
 	if err := plan.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -1375,10 +1375,76 @@ func TestEnsureActivatedCommitFailureKeepsPlan(t *testing.T) {
 	if _, ok := loadRetentionPlan(stateDir); ok {
 		t.Fatal("successful commit must remove the plan")
 	}
-	if got, ok := retainedLastGood(stateDir, "SUB1"); !ok || string(got) != "candidate" {
+	if got, ok := retainedLastGood(stateDir, "SUB1", testSUB1URL); !ok || string(got) != "candidate" {
 		t.Fatal("retry must write the retained content")
 	}
 	if got := strings.Count(fileBytes(t, logFile), "committed the deferred boot plan"); got != 1 {
 		t.Fatalf("successful commit must log once, got %d", got)
+	}
+}
+
+// P1-3: readCaches distinguishes absent, empty, unreadable and usable caches.
+func TestReadCachesStates(t *testing.T) {
+	dir := t.TempDir()
+	pv := httpProvider{name: "SUB1", url: testSUB1URL}
+	cache := providerCachePath(dir, pv)
+	if err := os.MkdirAll(filepath.Dir(cache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCaches(dir, []httpProvider{pv})["SUB1"].state; got != cacheAbsent {
+		t.Fatalf("absent cache state = %v", got)
+	}
+	if err := os.WriteFile(cache, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCaches(dir, []httpProvider{pv})["SUB1"].state; got != cacheEmpty {
+		t.Fatalf("empty cache state = %v", got)
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cache, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCaches(dir, []httpProvider{pv})["SUB1"].state; got != cacheUnreadable {
+		t.Fatalf("directory cache state = %v", got)
+	}
+	if err := os.Remove(cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cache, []byte("rules:\n  - MATCH,DIRECT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readCaches(dir, []httpProvider{pv})["SUB1"].state; got != cacheOK {
+		t.Fatalf("usable cache state = %v", got)
+	}
+}
+
+// P1-4: providerPool wires the per-provider health-check URL into the API
+// view; an empty Shape A URL falls back to the API's own testUrl.
+func TestProviderPoolUsesHealthCheckURL(t *testing.T) {
+	body := `{"name":"SUB1","testUrl":"https://hc.example/api","proxies":[
+		{"name":"a","alive":true,"history":[{"delay":10}],"extra":{"https://hc.example/shape":{"alive":false}}},
+		{"name":"b","alive":true,"history":[{"delay":10}],"extra":{"https://hc.example/shape":{"alive":true,"history":[{"delay":40}]}}}
+	]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	t.Setenv("UI_PORT", srv.URL[strings.LastIndex(srv.URL, ":")+1:])
+	r := &regenerator{}
+	st, err := r.providerPool("SUB1", "https://hc.example/shape")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Alive != 1 || st.Best != 40 {
+		t.Fatalf("Shape A hc URL must select extra state: %+v", st)
+	}
+	st, err = r.providerPool("SUB1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Alive != 2 || st.Best != 10 {
+		t.Fatalf("missing Shape A URL must fall back to API testUrl: %+v", st)
 	}
 }
