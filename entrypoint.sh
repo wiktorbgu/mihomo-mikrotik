@@ -861,6 +861,17 @@ elif [ "${ENVSUBST:-1}" -eq 1 ] && grep -qF '$SUBPOLICY_BLOCK' "$TEMPLATE_FILE" 
   # сюда же попадает IMPORT_RULES=1 при неисполнимом helper: громкое предупреждение, тот же блок
   [ "${IMPORT_RULES:-0}" = "1" ] && log "subpolicy: IMPORT_RULES=1 but /usr/bin/subpolicy is missing or not executable; using the plain template rules block"
   SUBPOLICY_BLOCK=$(subpolicy_default_rules)
+elif [ "${IMPORT_RULES:-0}" = "1" ]; then
+  # IMPORT_RULES=1, но импорт невозможен, потому что правила задаёт сам файл
+  # конфига: пользовательский файл используется дословно (envsubst выключен)
+  # либо в шаблоне нет маркера $SUBPOLICY_BLOCK. Поведение не меняется —
+  # правила файла всегда сильнее импорта, — но такой пропуск не обязан быть
+  # тихим: один громкий лог за загрузку с причиной.
+  if [ "${ENVSUBST:-1}" -ne 1 ]; then
+    log "subpolicy: import skipped: config file is user-defined (used verbatim, no envsubst); the config file's own rules govern"
+  else
+    log "subpolicy: import skipped: template defines no \$SUBPOLICY_BLOCK placeholder; the config file's own rules govern"
+  fi
 fi
 
 export SUBPOLICY_BLOCK

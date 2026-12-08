@@ -378,6 +378,51 @@ expect_eq "real gate chain (IMPORT_RULES=1, helper masked) falls through to the 
 [[ $(gate_count "subpolicy") == "1" ]] || {
   echo "FAIL: helper-masked boot must log only the single helper warning: $(cat "$GATE_LOG")"; exit 1; }
 
+# ---------------------------------------------------------------------------
+# 4b. loud skip: IMPORT_RULES=1, but import cannot proceed because the
+#     user's own configuration file governs. Two distinguishable reasons,
+#     each logged exactly once per boot, never on the master path: a user
+#     file is used verbatim (ENVSUBST=0, no envsubst at all), or the
+#     template carries no $SUBPOLICY_BLOCK marker (its own rules are final).
+#     No behavior change: $SUBPOLICY_BLOCK stays empty either way, so the
+#     file-defined rules stand untouched.
+# ---------------------------------------------------------------------------
+NO_MARKER_TEMPLATE="$WORK/no-marker-template.yaml"
+cat > "$NO_MARKER_TEMPLATE" <<'EOF'
+# a user template without the subpolicy markers: its own rules are final
+mixed-port: 1080
+proxies:
+  - name: USER-ONE
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+rules:
+  - DOMAIN,user.test,USER-ONE
+  - MATCH,DIRECT
+EOF
+
+B_MARKERLESS_BLOCK="$(run_entrypoint_gate_env 1 "$NO_MARKER_TEMPLATE" "")"
+[[ -z "$B_MARKERLESS_BLOCK" ]] || {
+  echo "FAIL: markerless skip must leave \$SUBPOLICY_BLOCK empty: $B_MARKERLESS_BLOCK"; exit 1; }
+[[ $(gate_count "import skipped") == "1" ]] || {
+  echo "FAIL: markerless skip must log exactly once per boot: $(cat "$GATE_LOG")"; exit 1; }
+[[ $(gate_count "template defines no") == "1" && $(gate_count "config file is user-defined") == "0" ]] || {
+  echo "FAIL: markerless skip must use the marker message only: $(cat "$GATE_LOG")"; exit 1; }
+[[ $(gate_count "subpolicy") == "1" ]] || {
+  echo "FAIL: markerless skip must log nothing but the skip message: $(cat "$GATE_LOG")"; exit 1; }
+expect_eq "markerless skip keeps the template's own rules" \
+  "$(envsubst_with "" "" < "$NO_MARKER_TEMPLATE" | normalize)" "$(normalize < "$NO_MARKER_TEMPLATE")"
+
+B_USERFILE_BLOCK="$(run_entrypoint_gate_env 1 "$TEMPLATE" 0)"
+[[ -z "$B_USERFILE_BLOCK" ]] || {
+  echo "FAIL: user-file skip must leave \$SUBPOLICY_BLOCK empty: $B_USERFILE_BLOCK"; exit 1; }
+[[ $(gate_count "import skipped") == "1" ]] || {
+  echo "FAIL: user-file skip must log exactly once per boot: $(cat "$GATE_LOG")"; exit 1; }
+[[ $(gate_count "config file is user-defined") == "1" && $(gate_count "template defines no") == "0" ]] || {
+  echo "FAIL: user-file skip must use the user-file message only: $(cat "$GATE_LOG")"; exit 1; }
+[[ $(gate_count "subpolicy") == "1" ]] || {
+  echo "FAIL: user-file skip must log nothing but the skip message: $(cat "$GATE_LOG")"; exit 1; }
+
 PROVIDERS_OF "$URL1" "$URL2"
 cp "$WORK/sub1.yaml" "$(cache_for "$URL1")"
 cp "$WORK/sub2.yaml" "$(cache_for "$URL2")"
@@ -473,9 +518,11 @@ printf '%s\n' '#!/bin/sh' 'echo "stub-mihomo version"' > /usr/bin/mihomo
 chmod +x /usr/bin/mihomo
 
 # masking wrapper at the gate path: run the REAL helper, then mask the block
-# file per $SUBPOLICY_MASK_MODE after a successful run; watch cycles must no-op
+# file per $SUBPOLICY_MASK_MODE after a successful run; watch cycles must no-op.
+# The marker file proves whether ANY subpolicy invocation happened at all.
 cat > /usr/bin/subpolicy <<'WRAP'
 #!/bin/bash
+: > /wrapper-ran
 if [ "$1" = "watch" ]; then exit 0; fi
 subpolicy_real_rc=0
 case "${SUBPOLICY_MASK_MODE:-}" in
@@ -552,6 +599,38 @@ grep -q 'refusing a rules-free config' /boot.log \
   || fail "M1 corner must keep its loud refusal message"
 [ ! -f "$CONFIG_OUT" ] || fail "M1 corner exits before generating the config"
 echo "ok: M1 (build failed, no fallback file) still refuses loudly with exit 1"
+
+# IMPORT_RULES=1 with a user-defined config file: the user's own rules stand
+# byte-identical, the skip is loud and distinct, no subpolicy runs at all
+rm -rf /work && mkdir -p /work/etc/mihomo
+cat > /work/etc/mihomo/my-config.yaml <<'USERCFG'
+mixed-port: 1080
+proxies:
+  - name: USER-ONE
+    type: socks5
+    server: 127.0.0.1
+    port: 1081
+rules:
+  - DOMAIN,user.test,USER-ONE
+  - MATCH,DIRECT
+USERCFG
+cp /work/etc/mihomo/my-config.yaml /work/etc/mihomo/my-config.orig
+rm -f /wrapper-ran
+export WORKDIR=/work/etc/mihomo CONFIG=my-config.yaml IMPORT_RULES=1 SUBPOLICY_MASK_MODE=real
+bash /repo/entrypoint.sh > /boot.log 2>&1
+[ "$?" = "0" ] || fail "user-file boot must not exit nonzero"
+[ "$(grep -c 'config file is user-defined' /boot.log)" = "1" ] \
+  || fail "user-file boot must log its skip reason exactly once"
+[ "$(grep -c 'template defines no' /boot.log)" = "0" ] \
+  || fail "user-file boot must use the user-file message only"
+[ "$(grep -c 'import skipped' /boot.log)" = "1" ] \
+  || fail "user-file boot must log exactly one subpolicy line"
+[ ! -e /wrapper-ran ] || fail "user-file boot must not run subpolicy (build or watch)"
+cmp /work/etc/mihomo/my-config.yaml /work/etc/mihomo/my-config.orig \
+  || fail "user-file boot must not modify the user config"
+grep -q 'DOMAIN,user.test,USER-ONE' /work/etc/mihomo/my-config.yaml \
+  || fail "user-file boot must keep the user rules in place"
+echo "ok: user config file governs (loud distinct skip, file untouched, no subpolicy runs)"
 PROBE
     docker run --rm \
       -v "$REPO:/repo:ro" \
