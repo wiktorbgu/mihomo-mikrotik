@@ -613,10 +613,25 @@ func TestFailedContentKeepsLastWorkingPolicy(t *testing.T) {
 		t.Fatalf("without retained state the policy must drop: %v", frag3.active)
 	}
 
-	// a parse hiccup also falls back to the retained policy
+	// a present-but-unparseable cache cannot validate server identities, so
+	// retained content is not activated (X2)
 	frag5, _ := buildFragment(env, providers, map[string][]byte{"SUB1": []byte("rules: [unclosed\n")}, state)
-	if !fragActive(frag5, "SUB1") || frag5.digest() != frag1.digest() {
-		t.Fatalf("fresh parse failure must keep the last working policy: %v", frag5.active)
+	if fragActive(frag5, "SUB1") {
+		t.Fatalf("present unparseable cache must not activate retained content: %v", frag5.active)
+	}
+	foundUnparseable := false
+	for _, n := range frag5.notes {
+		if strings.Contains(n, "fresh cache is unparseable; cannot validate the retained policy; not using it") {
+			foundUnparseable = true
+		}
+	}
+	if !foundUnparseable {
+		t.Fatalf("unparseable-cache drop must be distinct: %v", frag5.notes)
+	}
+	// an absent cache has no newer content to compare against: retention is used
+	frag5b, _ := buildFragmentState(env, providers, map[string]cacheEntry{"SUB1": {state: cacheAbsent}}, state)
+	if !fragActive(frag5b, "SUB1") || frag5b.digest() != frag1.digest() {
+		t.Fatalf("absent cache must keep the last working policy: %v", frag5b.active)
 	}
 
 	// failed cycles never touch the retained content
@@ -1265,5 +1280,209 @@ func TestGroupEmptyFallbackRendered(t *testing.T) {
 	}
 	if len(p.groups) != 1 || !strings.Contains(p.groups[0], "empty-fallback: \"COMPATIBLE\"") {
 		t.Fatalf("empty-fallback must be rendered:\n%s", strings.Join(p.groups, "\n---\n"))
+	}
+}
+
+// X1: empty-fallback must name a top-level non-group proxy. Builtins and
+// local template proxies pass; subscription servers/groups, local groups and
+// unknown names reject only the offending policy.
+func TestEmptyFallbackValidation(t *testing.T) {
+	env := mustEnv(t, shapeABase+`
+proxies:
+  - {name: LOCAL-ONE, type: vless, server: 127.0.0.1, port: 443}
+`)
+	cases := []struct {
+		name    string
+		doc     string
+		wantErr string
+	}{
+		{"builtin", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: COMPATIBLE}\nrules:\n  - MATCH,PROXY\n", ""},
+		{"local proxy", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: LOCAL-ONE}\nrules:\n  - MATCH,PROXY\n", ""},
+		{"server", "proxies:\n  - {name: A, type: vless}\nproxy-groups:\n  - {name: PROXY, type: fallback, proxies: [A], empty-fallback: A}\nrules:\n  - MATCH,PROXY\n", "subscription-defined server"},
+		{"local group", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: SELECTOR}\nrules:\n  - MATCH,PROXY\n", "local template group"},
+		{"subscription group", "proxy-groups:\n  - {name: G, type: select, proxies: [DIRECT]}\n  - {name: PROXY, type: fallback, proxies: [G], empty-fallback: G}\nrules:\n  - MATCH,PROXY\n", "subscription-defined group"},
+		{"unknown", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: NOPE}\nrules:\n  - MATCH,PROXY\n", "unknown proxy name"},
+		{"global group", "proxy-groups:\n  - {name: PROXY, type: fallback, proxies: [DIRECT], empty-fallback: GLOBAL}\nrules:\n  - MATCH,PROXY\n", "local template group"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("valid empty-fallback rejected: %v", err)
+				}
+				if len(p.groups) == 0 {
+					t.Fatal("expected group output")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("want error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+// One bad empty-fallback policy must not drop another subscription's policy.
+func TestEmptyFallbackRejectionIsPerPolicy(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	bad := "proxies:\n  - {name: A, type: vless}\nproxy-groups:\n  - {name: PROXY, type: fallback, proxies: [A], empty-fallback: A}\nrules:\n  - MATCH,PROXY\n"
+	good := "rules:\n  - MATCH,DIRECT\n"
+	frag := fragmentForDocs(t, env, map[string]string{"SUB1": bad, "SUB2": good})
+	if fragActive(frag, "SUB1") {
+		t.Fatalf("bad empty-fallback policy must be rejected: %v", frag.active)
+	}
+	if !fragActive(frag, "SUB2") {
+		t.Fatalf("good policy must stay active: %v", frag.active)
+	}
+	if strings.Contains(frag.groups, `"SUB1`) {
+		t.Fatalf("rejected policy must not emit groups:\n%s", frag.groups)
+	}
+}
+
+// X3: include-all truthiness mirrors Mihomo's weak bool decoder (bool and
+// integers only; strings are not decodable).
+func TestIncludeAllWeakTruthiness(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	for _, tc := range []struct {
+		name string
+		doc  string
+		err  string
+	}{
+		{"int true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: 1}\nrules:\n  - MATCH,PROXY\n", "cannot be reproduced"},
+		{"int false", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: 0}\nrules:\n  - MATCH,PROXY\n", ""},
+		{"string true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-proxies: \"true\"}\nrules:\n  - MATCH,PROXY\n", "unsupported value type"},
+		{"providers int true", "proxy-groups:\n  - {name: PROXY, type: select, proxies: [DIRECT], include-all-providers: 2}\nrules:\n  - MATCH,PROXY\n", "cannot be reproduced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, tc.doc))
+			if tc.err == "" {
+				if err != nil {
+					t.Fatalf("accepted case failed: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("want error containing %q, got %v", tc.err, err)
+			}
+		})
+	}
+}
+
+// X4: unambiguous provider filenames. safeName collisions ("SUB_1" vs
+// "SUB 1") and prefix names ("SUB1" vs "SUB1-2") must coexist.
+func TestRetentionFilenamesAreUnambiguous(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	state := t.TempDir()
+	good := "rules:\n  - MATCH,DIRECT\n"
+	pvUnderscore := httpProvider{name: "SUB_1", url: "https://u.example/a"}
+	pvSpace := httpProvider{name: "SUB 1", url: "https://u.example/b"}
+	for _, pv := range []httpProvider{pvUnderscore, pvSpace} {
+		_, plan := buildFragment(env, []httpProvider{pv}, map[string][]byte{pv.name: []byte(good)}, state)
+		if err := plan.commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := retainedLastGood(state, "SUB_1", pvUnderscore.url); !ok {
+		t.Fatal("SUB_1 retention missing")
+	}
+	if _, ok := retainedLastGood(state, "SUB 1", pvSpace.url); !ok {
+		t.Fatal("SUB 1 retention missing after safeName collision")
+	}
+
+	pvPlain := httpProvider{name: "SUB1", url: "https://u.example/c"}
+	pvPrefix := httpProvider{name: "SUB1-2", url: "https://u.example/d"}
+	for _, pv := range []httpProvider{pvPlain, pvPrefix} {
+		_, plan := buildFragment(env, []httpProvider{pv}, map[string][]byte{pv.name: []byte(good)}, state)
+		if err := plan.commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := purgeLastGood(state, "SUB1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := retainedLastGood(state, "SUB1", pvPlain.url); ok {
+		t.Fatal("SUB1 retention must be purged")
+	}
+	if _, ok := retainedLastGood(state, "SUB1-2", pvPrefix.url); !ok {
+		t.Fatal("SUB1 purge must not touch SUB1-2")
+	}
+
+	// URL change purges only that provider's variants, not others.
+	pvB := httpProvider{name: "SUB1", url: "https://u.example/e"}
+	bad := "proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,x.test,NOSUCH\n"
+	buildFragment(env, []httpProvider{pvB}, map[string][]byte{"SUB1": []byte(bad)}, state)
+	if _, ok := retainedLastGood(state, "SUB1", pvPlain.url); ok {
+		t.Fatal("stale SUB1 URL variant must be purged")
+	}
+	if _, ok := retainedLastGood(state, "SUB1-2", pvPrefix.url); !ok {
+		t.Fatal("SUB1-2 retention must survive a SUB1 URL change")
+	}
+}
+
+// X5: exact server targets are unsafe when the provider rewrites names or
+// filters the exposed proxies; health-check-only providers remain valid.
+func TestServerTargetsRejectedWithProviderModifiers(t *testing.T) {
+	doc := "proxies:\n  - {name: Finland, type: vless}\nrules:\n  - DOMAIN,x.test,Finland\n"
+	inject := func(extra string) *envInfo {
+		return mustEnv(t, strings.Replace(shapeABase,
+			`url: "https://panel.example.com/sub1"`,
+			`url: "https://panel.example.com/sub1"`+"\n"+extra, 1))
+	}
+	env := inject("    override:\n      additional-prefix: \"P-\"")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "name modifiers/filtering") {
+		t.Fatalf("additional-prefix must reject server targets, got %v", err)
+	}
+	env = inject("    filter: \"Finland\"")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err == nil ||
+		!strings.Contains(err.Error(), "name modifiers/filtering") {
+		t.Fatalf("filter must reject server targets, got %v", err)
+	}
+	env = inject("    health-check:\n      enable: true\n      url: https://hc.example/x")
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err != nil {
+		t.Fatalf("health-check-only provider must keep working: %v", err)
+	}
+	env = mustEnv(t, shapeABase)
+	if _, err := newExtractor(env).buildPolicy("SUB1", mustParseSub(t, doc)); err != nil {
+		t.Fatalf("plain provider must keep working: %v", err)
+	}
+}
+
+// X2: a present-but-unparseable fresh cache cannot validate retained server
+// identities, so it drops the policy; an absent cache still uses retention.
+func TestPresentUnparseableCacheDropsRetained(t *testing.T) {
+	env := mustEnv(t, shapeABase)
+	providers := providers2()
+	state := t.TempDir()
+	good := "rules:\n  - DOMAIN,a.test,REJECT\n  - MATCH,DIRECT\n"
+	frag1, plan := buildFragment(env, providers, map[string][]byte{"SUB1": []byte(good)}, state)
+	if !fragActive(frag1, "SUB1") {
+		t.Fatal("fixture must activate")
+	}
+	plan.commit()
+
+	bad := map[string]cacheEntry{"SUB1": {state: cacheOK, content: []byte("not: [valid")}}
+	frag2, _ := buildFragmentState(env, providers, bad, state)
+	if fragActive(frag2, "SUB1") {
+		t.Fatalf("unparseable present cache must drop retained: %v", frag2.active)
+	}
+	found := false
+	for _, n := range frag2.notes {
+		if strings.Contains(n, "fresh cache is unparseable; cannot validate the retained policy; not using it") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("distinct unparseable note missing: %v", frag2.notes)
+	}
+	if _, ok := retainedLastGood(state, "SUB1", testSUB1URL); !ok {
+		t.Fatal("retention itself should remain stored for a later usable fetch")
+	}
+
+	absent := map[string]cacheEntry{"SUB1": {state: cacheAbsent}}
+	frag3, _ := buildFragmentState(env, providers, absent, state)
+	if !fragActive(frag3, "SUB1") || frag3.digest() != frag1.digest() {
+		t.Fatalf("absent cache must still use retention: %v", frag3.active)
 	}
 }

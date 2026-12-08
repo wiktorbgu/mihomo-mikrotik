@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -289,17 +290,22 @@ func missingServerRefs(p *policy, current *subscription) []string {
 // extractPolicies parses every provider cache and maps its policy. A provider
 // whose fresh fetch carries no rules contributes nothing (and its routing
 // option disappears on the next regeneration) — that is a legitimate content
-// change, kept distinct from failures. A missing/empty/unreadable cache is a
-// temporary unavailability and uses retained content when present, while
-// present-and-parseable rules removal purges it immediately. Fresh content
-// that fails to parse or map falls back to retained content too, but only
-// when every server it references still exists in the current provider.
+// change, kept distinct from failures. A missing/empty/IO-unreadable cache is
+// a temporary unavailability with no newer content to compare against and
+// uses retained content when present. A present-but-unparseable cache is
+// different: server identities cannot be validated, so retained content is
+// not activated. Present-and-parseable rules removal purges retention.
 func extractPolicies(env *envInfo, providers []httpProvider, caches map[string]cacheEntry, stateDir string, deferPurge bool) ([]*policy, []string, retentionPlan) {
 	var policies []*policy
 	var notes []string
 	plan := retentionPlan{stateDir: stateDir, content: map[string]retentionEntry{}}
+	safeCounts := map[string]int{}
+	for _, pv := range providers {
+		safeCounts[safeName(pv.name)]++
+	}
 	for _, pv := range providers {
 		urlHash := providerURLHash(pv.url)
+		purgeLegacyLastGood(stateDir, pv.name, urlHash, safeCounts)
 		purgeStaleLastGood(stateDir, pv.name, urlHash)
 
 		entry, ok := caches[pv.name]
@@ -308,6 +314,7 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string]c
 		}
 		var freshSub *subscription
 		var fail string
+		unparseable := false
 		if entry.state == cacheOK {
 			sub, perr := readCache(entry.content)
 			if perr == nil {
@@ -331,12 +338,17 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string]c
 				}
 			} else {
 				fail = fmtProviderError(pv.name, perr)
+				unparseable = true
 			}
 		} else {
 			fail = fmtCacheFailure(pv, entry)
 		}
 
 		if good, hasGood := retainedLastGood(stateDir, pv.name, pv.url); hasGood {
+			if unparseable {
+				notes = append(notes, fail+"; fresh cache is unparseable; cannot validate the retained policy; not using it")
+				continue
+			}
 			last, gerr := mapContent(env, pv, good)
 			if gerr != nil {
 				notes = append(notes, fail+"; retained last working policy is also unmappable: "+gerr.Error())
@@ -361,8 +373,29 @@ func extractPolicies(env *envInfo, providers []httpProvider, caches map[string]c
 // successfully mapped subscription content per provider.
 const lastGoodDirName = "lastgood"
 
+// providerKey is an unambiguous filename component: hex of the provider
+// bytes avoids safeName collisions such as "SUB 1" vs "SUB_1".
+func providerKey(provider string) string {
+	return hex.EncodeToString([]byte(provider))
+}
+
 func lastGoodPath(stateDir, provider, urlHash string) string {
-	return filepath.Join(stateDir, lastGoodDirName, safeName(provider)+"-"+urlHash+".yaml")
+	return filepath.Join(stateDir, lastGoodDirName, providerKey(provider)+"-"+urlHash+".yaml")
+}
+
+// purgeLegacyLastGood removes only exact old-format names whose safeName is
+// unique among the current providers. Ambiguous legacy globs are ignored
+// rather than risking deletion of another provider's file.
+func purgeLegacyLastGood(stateDir, provider, urlHash string, safeCounts map[string]int) {
+	if stateDir == "" || safeCounts[safeName(provider)] != 1 {
+		return
+	}
+	for _, name := range []string{safeName(provider) + ".yaml", safeName(provider) + "-" + urlHash + ".yaml"} {
+		path := filepath.Join(stateDir, lastGoodDirName, name)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			logf("cannot purge legacy retained policy %s: %v", path, err)
+		}
+	}
 }
 
 // purgeStaleLastGood removes retained content of the same provider that was
@@ -371,17 +404,14 @@ func purgeStaleLastGood(stateDir, provider, currentURLHash string) {
 	if stateDir == "" {
 		return
 	}
-	pattern := filepath.Join(stateDir, lastGoodDirName, safeName(provider)+"-*.yaml")
+	pattern := filepath.Join(stateDir, lastGoodDirName, providerKey(provider)+"-*.yaml")
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return
 	}
-	legacy := filepath.Join(stateDir, lastGoodDirName, safeName(provider)+".yaml")
-	if err := os.Remove(legacy); err != nil && !os.IsNotExist(err) {
-		logf("cannot purge stale retained policy %s: %v", legacy, err)
-	}
+	current := providerKey(provider) + "-" + currentURLHash + ".yaml"
 	for _, path := range matches {
-		if filepath.Base(path) == safeName(provider)+"-"+currentURLHash+".yaml" {
+		if filepath.Base(path) == current {
 			continue
 		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
@@ -425,13 +455,11 @@ func purgeLastGood(stateDir, provider string) error {
 	if stateDir == "" {
 		return nil
 	}
-	pattern := filepath.Join(stateDir, lastGoodDirName, safeName(provider)+"-*.yaml")
+	pattern := filepath.Join(stateDir, lastGoodDirName, providerKey(provider)+"-*.yaml")
 	matches, err := filepath.Glob(pattern)
 	if err != nil {
 		return err
 	}
-	legacy := filepath.Join(stateDir, lastGoodDirName, safeName(provider)+".yaml")
-	matches = append(matches, legacy)
 	for _, path := range matches {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove %s: %w", path, err)

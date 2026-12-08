@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -73,6 +74,14 @@ var allowedRuleProviderBehaviors = map[string]bool{
 	"domain": true, "ipcidr": true, "classical": true,
 }
 
+// emptyFallbackBuiltins are top-level adapters (not proxy groups) that
+// Mihomo accepts as empty-fallback. GLOBAL is a group and is deliberately
+// absent.
+var emptyFallbackBuiltins = map[string]bool{
+	"COMPATIBLE": true, "DIRECT": true, "REJECT": true, "REJECT-DROP": true,
+	"PASS": true, "PASS-RULE": true,
+}
+
 // --------------------------------------------------------------------------
 // YAML models
 // --------------------------------------------------------------------------
@@ -95,21 +104,46 @@ type httpProvider struct {
 // envInfo is the name universe imported policies must fit into.
 type envInfo struct {
 	localNames                   map[string]bool // existing proxy/group names of the config
+	localProxyNames              map[string]bool // subset: top-level proxies only (not groups)
 	providerNames                map[string]bool
-	localRuleProviderNames       map[string]bool // existing rule-provider names of the config
-	hasLocalRuleProvidersSection bool            // a rule-providers: key exists even if empty
+	providerNameModifiers        map[string][]string // provider -> name/filter modifier reasons
+	localRuleProviderNames       map[string]bool     // existing rule-provider names of the config
+	hasLocalRuleProvidersSection bool                // a rule-providers: key exists even if empty
 }
 
 func defaultEnvInfo() *envInfo {
 	env := &envInfo{
 		localNames:             map[string]bool{},
+		localProxyNames:        map[string]bool{},
 		providerNames:          map[string]bool{},
+		providerNameModifiers:  map[string][]string{},
 		localRuleProviderNames: map[string]bool{},
 	}
 	for _, name := range templateGroups {
 		env.localNames[name] = true
 	}
 	return env
+}
+
+// providerModifierReasons lists provider-level settings that can rename or
+// filter the exposed proxies before policy mapping sees them. Exact server
+// targets cannot be guaranteed through such a provider.
+func providerModifierReasons(pv map[string]any) []string {
+	var reasons []string
+	for _, field := range []string{"filter", "exclude-filter", "exclude-type", "include-type"} {
+		if v, ok := pv[field].(string); ok && v != "" {
+			reasons = append(reasons, field)
+		}
+	}
+	if ov, ok := pv["override"].(map[string]any); ok {
+		for _, field := range []string{"additional-prefix", "additional-suffix"} {
+			if v, ok := ov[field].(string); ok && v != "" {
+				reasons = append(reasons, "override."+field)
+			}
+		}
+	}
+	sort.Strings(reasons)
+	return reasons
 }
 
 func loadEnvInfo(buf []byte) (*envInfo, error) {
@@ -121,6 +155,7 @@ func loadEnvInfo(buf []byte) (*envInfo, error) {
 	for _, p := range cfg.Proxies {
 		if name, ok := p["name"].(string); ok && name != "" {
 			env.localNames[name] = true
+			env.localProxyNames[name] = true
 		}
 	}
 	for _, g := range cfg.ProxyGroups {
@@ -128,8 +163,11 @@ func loadEnvInfo(buf []byte) (*envInfo, error) {
 			env.localNames[name] = true
 		}
 	}
-	for name := range cfg.ProxyProviders {
+	for name, pv := range cfg.ProxyProviders {
 		env.providerNames[name] = true
+		if reasons := providerModifierReasons(pv); len(reasons) > 0 {
+			env.providerNameModifiers[name] = reasons
+		}
 	}
 	for name := range cfg.RuleProviders {
 		env.localRuleProviderNames[name] = true
@@ -396,6 +434,61 @@ func localNameCollision(kind, name, provider string) error {
 	return fmt.Errorf("name collision with local template group: subscription %s defines %s %q, which also exists in the local config", provider, kind, name)
 }
 
+// weakBool mirrors common/structure's WeaklyTypedInput bool decoder: bool,
+// signed integers and unsigned integers are accepted (non-zero = true);
+// strings and floats are not.
+func weakBool(v any) (value bool, ok bool) {
+	switch t := v.(type) {
+	case bool:
+		return t, true
+	case int:
+		return t != 0, true
+	case int8:
+		return t != 0, true
+	case int16:
+		return t != 0, true
+	case int32:
+		return t != 0, true
+	case int64:
+		return t != 0, true
+	case uint:
+		return t != 0, true
+	case uint8:
+		return t != 0, true
+	case uint16:
+		return t != 0, true
+	case uint32:
+		return t != 0, true
+	case uint64:
+		return t != 0, true
+	default:
+		return false, false
+	}
+}
+
+// validateEmptyFallback rejects values Mihomo cannot use: subscription
+// servers are exposed only as filtered groups, local groups are groups, and
+// unknown names do not exist. Only top-level builtin proxies and local
+// template proxies are valid.
+func (e *extractor) validateEmptyFallback(p *policy, group, value string) error {
+	if value == "" {
+		return nil // Mihomo defaults to COMPATIBLE
+	}
+	if kind := p.localCollisionKind(value); kind != "" {
+		return fmt.Errorf("group %q empty-fallback %q: subscription-defined %s targets are exposed only as groups and cannot be used", group, value, kind)
+	}
+	if emptyFallbackBuiltins[value] {
+		return nil
+	}
+	if value == "GLOBAL" || (e.env.localNames[value] && !e.env.localProxyNames[value]) {
+		return fmt.Errorf("group %q empty-fallback %q: local template group is a proxy group and cannot be used", group, value)
+	}
+	if e.env.localProxyNames[value] {
+		return nil
+	}
+	return fmt.Errorf("group %q empty-fallback %q: unknown proxy name", group, value)
+}
+
 // mapTarget resolves an imported rule target against the config namespaces.
 func (e *extractor) mapTarget(p *policy, target string) (string, error) {
 	t := strings.TrimSpace(target)
@@ -516,7 +609,11 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 	}
 	for _, field := range []string{"include-all", "include-all-proxies", "include-all-providers"} {
 		if v, ok := def[field]; ok {
-			if b, _ := v.(bool); b {
+			b, decodable := weakBool(v)
+			if !decodable {
+				return fmt.Errorf("group %q %s has unsupported value type %T (Mihomo weak decoder accepts only bool/integer)", origName, field, v)
+			}
+			if b {
 				return fmt.Errorf("group %q uses %s, which cannot be reproduced from the subscription alone", origName, field)
 			}
 		}
@@ -577,6 +674,15 @@ func (e *extractor) importGroup(p *policy, origName string) error {
 			continue // server refs are filtered groups; no group-level provider filter
 		}
 		if v, ok := def[field]; ok && v != nil {
+			if field == "empty-fallback" {
+				value, isString := v.(string)
+				if !isString {
+					return fmt.Errorf("group %q empty-fallback must be a string", origName)
+				}
+				if err := e.validateEmptyFallback(p, origName, value); err != nil {
+					return err
+				}
+			}
 			lines = append(lines, yamlFieldLines(4, field, v)...)
 		}
 	}
@@ -712,6 +818,11 @@ func (e *extractor) buildPolicy(provider string, sub *subscription) (*policy, er
 		// rules follows the template default route (GLOBAL) instead of
 		// falling back into the DISPATCH loop (which would recurse).
 		p.resolvedRules = append(p.resolvedRules, "MATCH,GLOBAL")
+	}
+	if len(p.serverRefs) > 0 {
+		if reasons := e.env.providerNameModifiers[provider]; len(reasons) > 0 {
+			return nil, fmt.Errorf("provider %s applies name modifiers/filtering (%s); exact server targets cannot be guaranteed", provider, strings.Join(reasons, ", "))
+		}
 	}
 	if len(p.ruleProviders) > 0 &&
 		(len(e.env.localRuleProviderNames) > 0 || e.env.hasLocalRuleProvidersSection) {

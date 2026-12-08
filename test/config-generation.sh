@@ -352,6 +352,38 @@ assert "RULE-SET,SUB1 ads,REJECT" in cfg["sub-rules"]["SUB1"]
 print("ok: rule-provider namespace and per-server filtered group")
 EOF
 
+# X1: empty-fallback must be a top-level non-group proxy. COMPATIBLE is valid
+# and must survive into a config accepted by the real test binary.
+cat > "$WORK/sub1-emptyfb.yaml" <<'EOF'
+proxies:
+  - name: SUB1-One
+    type: vless
+    server: 10.11.0.1
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000001
+proxy-groups:
+  - name: PROXY
+    type: fallback
+    proxies:
+      - SUB1-One
+      - DIRECT
+    empty-fallback: COMPATIBLE
+rules:
+  - MATCH,PROXY
+EOF
+cp "$WORK/sub1-emptyfb.yaml" "$(cache_for "$URL1")"
+helper_build "$WORK/shapeEF"
+envsubst_with "$(cat "$WORK/shapeEF/block")" "$(cat "$WORK/shapeEF/groups")" < "$TEMPLATE" > "$WORK/empty-fallback.yaml"
+python3 - "$WORK/empty-fallback.yaml" <<'EOF'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1]))
+groups = {g["name"]: g for g in cfg["proxy-groups"]}
+g = groups["SUB1 PROXY"]
+assert g["proxies"] == ["SUB1 SUB1-One", "DIRECT"], g
+assert g["empty-fallback"] == "COMPATIBLE", g
+print("ok: empty-fallback COMPATIBLE retained with authored order")
+EOF
+
 # 3x-ui-shaped subscription: several groups partition one server pool and one
 # rule targets a single server. Every imported group keeps its exact subset.
 cat > "$WORK/sub1-3xui.yaml" <<'EOF'
@@ -932,7 +964,8 @@ boot_previous() { # (mask-mode, default real)
   # a real provider cache makes the helper produce a non-empty retention plan
   sub1_url=$(printf '%s\n' "$PROVIDERS_BLOCK" | sed -n '/^  SUB1:/,/^  SUB2:/{s/^    url: "\(.*\)"/\1/p}')
   url_hash=$(printf '%s' "$sub1_url" | sha256sum | cut -c1-12)
-  LASTGOOD_FILE="/work/etc/mihomo/.subpolicy/lastgood/SUB1-$url_hash.yaml"
+  provider_key=$(printf '%s' SUB1 | od -An -tx1 | tr -d ' \n')
+  LASTGOOD_FILE="/work/etc/mihomo/.subpolicy/lastgood/$provider_key-$url_hash.yaml"
   printf 'retained-good-A\n' > "$LASTGOOD_FILE"
   cache_path="/work/etc/mihomo/proxies/$(printf '%s' "$sub1_url" | md5sum | cut -d' ' -f1)"
   cat > "$cache_path" <<'CACHE'
@@ -1102,6 +1135,8 @@ fi
 if [[ -n "$MIHOMO_BIN" ]] && command -v "$MIHOMO_BIN" >/dev/null 2>&1; then
   "$MIHOMO_BIN" -t -d "$WORKDIR" -f "$SHAPE_B_CFG" >/dev/null
   echo "ok: mihomo -t accepted the Shape B config"
+  "$MIHOMO_BIN" -t -d "$WORKDIR" -f "$WORK/empty-fallback.yaml" >/dev/null
+  echo "ok: mihomo -t accepted the empty-fallback COMPATIBLE config"
 fi
 
 echo "PASS test/config-generation.sh"
