@@ -1,0 +1,260 @@
+#!/bin/sh
+# Общая функция логирования
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2
+}
+
+yaml_quote() {
+  sed 's/\\/\\\\/g; s/"/\\"/g; s/.*/"&"/'
+}
+
+set_default_var() {
+    local name="$1"
+    local var="$2"
+    local value
+
+    value="$(printenv "${var}_${name}")"
+    [ -z "$value" ] && value="$(printenv "$var")"
+
+    printf '%s' "$value"
+}
+
+format_yaml_list() {
+    local value="$1"
+    # Количество пробелов перед элементом списка, по умолчанию 2
+    local indent="${2:-2}"
+    # символ разделителя
+    local separator="${3:-|}"
+    local quote="${4:-0}"
+    local expand="${5:-1}"
+
+    # Раскрываем вложенные ENV-переменные, если разрешено
+    if [ "$expand" = "1" ]; then
+        eval "value=\"$value\""
+    fi
+
+    printf '%s\n' "$value" |
+        tr "$separator" '\n' |
+        while IFS= read -r item; do
+            item=$(printf '%s' "$item" |
+                sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+
+            [ -n "$item" ] || continue
+
+            # При необходимости экранируем и заключаем в YAML-кавычки
+            if [ "$quote" = "1" ]; then
+                item=$(printf '%s' "$item" | yaml_quote)
+            fi
+
+            printf '\n%*s- %s' "$indent" '' "$item"
+        done
+}
+
+add_provider() {
+    local name="$1"
+    local type="$2"        # file / http / inline
+    local source="$3"      # path / url / YAML payload
+    local quoted_source=""
+    local source_key="path"
+    local source_yaml=""
+    local sub_params=""
+
+    # параметры только для http-провайдеров
+    if [[ "$type" == "http" ]]; then
+        source_key="url"
+        local filter="$(set_default_var "$name" "PROVIDER_FILTER")"
+        local exclude_filter="$(set_default_var "$name" "PROVIDER_EXCLUDE_FILTER")"
+        local exclude_type="$(set_default_var "$name" "PROVIDER_EXCLUDE_TYPE")"
+        local provider_interval="$(set_default_var "$name" "PROVIDER_INTERVAL")"
+        local headers_raw="$(set_default_var "$name" "PROVIDER_HEADER")"
+
+        local custom_headers=""
+        if [ -n "$headers_raw" ]; then
+            headers_raw=$(printf '%s' "$headers_raw" | tr '#' '|')
+            OLDIFS=$IFS; IFS='|'
+            for pair in $headers_raw; do
+                [ -z "$pair" ] && continue
+                case "$pair" in
+                    *=*) h_key="${pair%%=*}"; h_val="${pair#*=}" ;;
+                    *:*) h_key="${pair%%:*}"; h_val="${pair#*:}" ;;
+                    *) continue ;;
+                esac
+                # Очищаем пробелы по краям (так что можно писать с пробелами вокруг |)
+                h_key=$(printf '%s' "$h_key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                h_val=$(printf '%s' "$h_val" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//; s/"/\\"/g')
+                [ -n "$h_key" ] && [ -n "$h_val" ] && custom_headers="${custom_headers}
+      ${h_key}:
+      - \"${h_val}\""
+            done
+            IFS=$OLDIFS
+        fi
+
+        # Добавляем системный HWID только если пользователь не передал свой x-hwid
+        local hwid_header=""
+        if ! echo "$headers_raw" | grep -qi "x-hwid"; then
+            hwid_header="
+      x-hwid:
+      - $HWID"
+        fi
+
+        sub_params="
+    interval: ${provider_interval}
+    header:${hwid_header}${custom_headers}"
+
+        [ -n "$filter" ] && sub_params="${sub_params}"$'\n'"    filter: \"${filter}\""
+        [ -n "$exclude_filter" ] && sub_params="${sub_params}"$'\n'"    exclude-filter: \"${exclude_filter}\""
+        [ -n "$exclude_type" ] && sub_params="${sub_params}"$'\n'"    exclude-type: \"${exclude_type}\""
+    fi
+
+    # Inline-провайдеры хранят сгенерированные списки прокси в основном конфиге, без записи отдельных файлов.
+    if [[ "$type" == "inline" ]]; then
+        source_key="payload"
+        source_yaml="    payload:
+$(printf '%s\n' "$source" | sed 's/^/      /')"
+    else
+        quoted_source="$(printf '%s' "$source" | yaml_quote)"
+        source_yaml="    ${source_key}: ${quoted_source}"
+    fi
+
+    # индивидуальный override для провайдера
+    local override=""
+    local value
+    local param
+    local var
+
+    for param in tfo mptcp udp udp-over-tcp down up skip-cert-verify name-cert-verify dialer-proxy additional-prefix additional-suffix; do
+        var="PROVIDER_$(printf '%s' "$param" | tr '[:lower:]-' '[:upper:]_')_${name}"
+        value="$(printenv "$var")"
+        [ -n "$value" ] || continue
+
+        case "$param" in
+            # boolean параметры без кавычек
+            tfo|mptcp|udp|udp-over-tcp|skip-cert-verify)
+                override="${override}"$'\n'"      ${param}: ${value}" ;;
+            *)
+                override="${override}"$'\n'"      ${param}: \"${value}\"" ;;
+        esac
+    done
+
+    # override-expr (разделитель #, поддержка общего и индивидуального ENV)
+    local override_expr_raw
+    override_expr_raw="$(set_default_var "$name" "PROVIDER_OVERRIDE_EXPR")"
+
+    if [ -n "$override_expr_raw" ]; then
+        local override_expr_yaml
+        override_expr_yaml="$(format_yaml_list "$override_expr_raw" 8 '#' 1 0)"
+
+        if [ -n "$override_expr_yaml" ]; then
+            override="${override}"$'\n'"      override-expr:${override_expr_yaml}"
+        fi
+    fi
+
+    [ -n "$override" ] && sub_params="${sub_params}"$'\n'"    override:"$override""
+
+    local health_check_enable="$(set_default_var "$name" "HEALTH_CHECK_ENABLE")"
+    local health_check_url="$(set_default_var "$name" "HEALTH_CHECK_URL")"
+    local health_check_interval="$(set_default_var "$name" "HEALTH_CHECK_INTERVAL")"
+    local health_check_timeout="$(set_default_var "$name" "HEALTH_CHECK_TIMEOUT")"
+    local health_check_lazy="$(set_default_var "$name" "HEALTH_CHECK_LAZY")"
+    local health_check_expected_status="$(set_default_var "$name" "HEALTH_CHECK_EXPECTED_STATUS")"
+
+    PROVIDERS_BLOCK="${PROVIDERS_BLOCK}  ${name}:
+    type: ${type}
+${source_yaml}${sub_params}
+    health-check:
+      enable: ${health_check_enable}
+      url: ${health_check_url}
+      interval: ${health_check_interval}
+      timeout: ${health_check_timeout}
+      lazy: ${health_check_lazy}
+      expected-status: ${health_check_expected_status}
+"
+
+    PROVIDERS_LIST="${PROVIDERS_LIST}      - ${name}"$'\n'
+}
+
+# user proxies
+# Один проход по файлу: N<TAB>имя прокси, D<TAB>цель dialer-proxy.
+scan_user_proxy_file() {
+    awk '
+        function scalar(value, quote, i, rest) {
+            sub(/^[[:space:]]+/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            quote = substr(value, 1, 1)
+            if (quote == "\"" || quote == "\047") {
+                for (i = 2; i <= length(value); i++) {
+                    if (substr(value, i, 1) == quote && substr(value, i - 1, 1) != "\\") {
+                        rest = substr(value, i + 1)
+                        if (rest ~ /^[[:space:]]*(#.*)?$/)
+                            return substr(value, 2, i - 2)
+                    }
+                }
+            }
+            sub(/[[:space:]]+#.*$/, "", value)
+            sub(/[[:space:]]+$/, "", value)
+            return value
+        }
+        /^proxies:[[:space:]]*(#.*)?$/ { in_proxies = 1; next }
+        /^[^[:space:]#-][^:]*:/ { in_proxies = 0 }
+        in_proxies && /^[[:space:]]*-[[:space:]]*name:[[:space:]]*/ {
+            value = $0
+            sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/, "", value)
+            value = scalar(value)
+            if (value != "") print "N\t" value
+        }
+        in_proxies && /^[[:space:]]+dialer-proxy:[[:space:]]*/ {
+            value = $0
+            sub(/^[[:space:]]+dialer-proxy:[[:space:]]*/, "", value)
+            value = scalar(value)
+            if (value != "" && value != "null" && value != "~") print "D\t" value
+        }
+    ' "$1"
+}
+
+user_proxy_is_promoted() {
+    printf '%s\n' "$USER_PROXY_PROMOTED" | grep -Fqx -- "$1"
+}
+
+extract_user_proxy_entries() {
+    awk '
+        /^---[[:space:]]*$/ || /^\.\.\.[[:space:]]*$/ { next }
+        /^[[:space:]]*#/ { if (in_proxies) lines[++count] = $0; next }
+        /^[[:space:]]*$/  { if (in_proxies) lines[++count] = $0; next }
+        /^[^[:space:]#-][^:]*:/ {
+            key = $0
+            sub(/:.*/, "", key)
+            sub(/[[:space:]]+$/, "", key)
+            if (key == "proxies") {
+                if (found) invalid = 1
+                found = 1
+                in_proxies = 1
+                next
+            }
+            if (in_proxies) in_proxies = 0
+            invalid = 1
+            next
+        }
+        in_proxies {
+            lines[++count] = $0
+            if ($0 !~ /^[[:space:]]*(#|$)/) {
+                line = $0
+                sub(/^ */, "", line)
+                indent = length($0) - length(line)
+                if (!base_set || indent < base) { base = indent; base_set = 1 }
+            }
+        }
+        END {
+            if (!found || invalid || !base_set) exit 2
+            for (i = 1; i <= count; i++) {
+                line = lines[i]
+                if (line ~ /^[[:space:]]*$/) { print ""; continue }
+                sub(/^ */, "", line)
+                indent = length(lines[i]) - length(line)
+                if (indent >= base) line = substr(lines[i], base + 1)
+                else line = substr(lines[i], indent + 1)
+                print "  " line
+            }
+        }
+    ' "$1"
+}
+

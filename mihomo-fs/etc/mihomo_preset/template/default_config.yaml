@@ -39,6 +39,9 @@ dns:
   nameserver: $DNS_NAMESERVER
   proxy-server-nameserver: $DNS_PROXY_SERVER_NAMESERVER
 
+proxies:
+$PROXIES_BLOCK
+
 proxy-providers:
 $PROVIDERS_BLOCK
 
@@ -54,28 +57,30 @@ proxy-groups:
   
   - name: AUTO
     type: url-test
-    use:
-$PROVIDERS_LIST
+    include-all: true
+    tolerance: $GROUP_TOLERANCE
+    interval: $GROUP_INTERVAL
+    empty-fallback: $GROUP_EMPTY_FALLBACK
     <<: *health-check
-    lazy: false
-    tolerance: $TOLERANCE
 
   - name: FALLBACK
     type: fallback
-    use:
-$PROVIDERS_LIST
+    include-all: true
+    interval: $GROUP_INTERVAL
+    empty-fallback: $GROUP_EMPTY_FALLBACK
     <<: *health-check
 
   - name: MANUAL
     type: select
-    use:
-$PROVIDERS_LIST
+    include-all: true
+    empty-fallback: $GROUP_EMPTY_FALLBACK
 
   - name: LOADBALANCE
     type: load-balance
+    include-all: true
     strategy: $LOADBALANCE_STRATEGY
-    use:
-$PROVIDERS_LIST
+    interval: $GROUP_INTERVAL
+    empty-fallback: $GROUP_EMPTY_FALLBACK
     <<: *health-check
 
   - name: QUIC UDP 443

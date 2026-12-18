@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM alpine AS prebuild
+FROM --platform=$BUILDPLATFORM golang:alpine AS prebuild
 
 # инструменты для сборки
 RUN apk add --no-cache git go bash curl jq gzip tar unzip ca-certificates make upx
@@ -20,7 +20,7 @@ RUN BUILDTIME=$(date -u '+%a %b %d %H:%M:%S UTC %Y') && \
     test -n "$TAG" && \
     git clone --depth=1 --branch "$TAG" --single-branch https://github.com/MetaCubeX/mihomo.git /src && \
     echo "Updating version.go with TAG=${TAG} and BUILDTIME=${BUILDTIME}" && \
-    sed -i "s|Version\s*=.*|Version = \"${TAG}\"|" constant/version.go && \
+    sed -i "s|Version\s*=.*|Version = \"${TAG} mod\"|" constant/version.go && \
     sed -i "s|BuildTime\s*=.*|BuildTime = \"${BUILDTIME}\"|" constant/version.go
 
 # SRC-IP-CIDR support in dns.fake-ip-filter
@@ -79,6 +79,90 @@ RUN set -eu; \
     grep -Fq 'hello.SessionId[1] = 3' component/tls/reality.go; \
     grep -Fq 'hello.SessionId[2] = 27' component/tls/reality.go; \
     echo "Reality minClientVer patch applied and verified"
+
+
+# Сборка hpwnr из исходников с поддержкой HTTP-fetch и расшифровки подписок.
+# Сборочные toolchain для ARM берём из зафиксированного набора musl.cc и проверяем по SHA256.
+FROM --platform=$BUILDPLATFORM rust:alpine AS hpwnr-build
+ARG TARGETARCH
+ARG TARGETVARIANT
+ARG HPWNR_REF=ccc90da2e4bbf01e29d6d8ae7cc0022b7c51c92a
+
+RUN apk add --no-cache git curl build-base
+
+RUN set -eux; \
+    case "$TARGETARCH-$TARGETVARIANT" in \
+        amd64-*) \
+            HPWNR_TARGET="x86_64-unknown-linux-musl"; \
+            HPWNR_ENV="x86_64_unknown_linux_musl"; \
+            HPWNR_LINKER="cc"; HPWNR_CC="cc"; HPWNR_AR="ar"; \
+            TOOLCHAIN_URL=""; TOOLCHAIN_SHA=""; HPWNR_CFLAGS="" ;; \
+        arm64-*) \
+            HPWNR_TARGET="aarch64-unknown-linux-musl"; \
+            HPWNR_ENV="aarch64_unknown_linux_musl"; \
+            HPWNR_LINKER="/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-gcc"; \
+            HPWNR_CC="$HPWNR_LINKER"; HPWNR_AR="/opt/aarch64-linux-musl-cross/bin/aarch64-linux-musl-ar"; \
+            TOOLCHAIN_URL="https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/aarch64-linux-musl-cross.tgz"; \
+            TOOLCHAIN_SHA="c909817856d6ceda86aa510894fa3527eac7989f0ef6e87b5721c58737a06c38"; \
+            HPWNR_CFLAGS="" ;; \
+        arm-v7) \
+            HPWNR_TARGET="armv7-unknown-linux-musleabihf"; \
+            HPWNR_ENV="armv7_unknown_linux_musleabihf"; \
+            HPWNR_LINKER="/opt/arm-linux-musleabihf-cross/bin/arm-linux-musleabihf-gcc"; \
+            HPWNR_CC="$HPWNR_LINKER"; HPWNR_AR="/opt/arm-linux-musleabihf-cross/bin/arm-linux-musleabihf-ar"; \
+            TOOLCHAIN_URL="https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/arm-linux-musleabihf-cross.tgz"; \
+            TOOLCHAIN_SHA="11e155a090789c854afb5d91e57c81f441ccdb92f7f277789c3a6d5884a68e58"; \
+            HPWNR_CFLAGS="-march=armv7-a -mfloat-abi=hard" ;; \
+        arm-v5) \
+            HPWNR_TARGET="armv5te-unknown-linux-musleabi"; \
+            HPWNR_ENV="armv5te_unknown_linux_musleabi"; \
+            HPWNR_LINKER="/opt/armv5l-linux-musleabi-cross/bin/armv5l-linux-musleabi-gcc"; \
+            HPWNR_CC="$HPWNR_LINKER"; HPWNR_AR="/opt/armv5l-linux-musleabi-cross/bin/armv5l-linux-musleabi-ar"; \
+            TOOLCHAIN_URL="https://github.com/musl-cc/musl.cc/releases/download/v0.0.1/armv5l-linux-musleabi-cross.tgz"; \
+            TOOLCHAIN_SHA="c17a278b6824f642083e6e499cd2a5a432cb0a4c662092b62e5bd716e1fa329b"; \
+            HPWNR_CFLAGS="-march=armv5te -marm -mfloat-abi=soft" ;; \
+        *) \
+            mkdir -p /out; \
+            printf 'HPWNR_SUPPORTED=0\n' > /tmp/hpwnr-build.env; \
+            echo "HPWNR source build skipped for unsupported target: $TARGETARCH-$TARGETVARIANT"; \
+            exit 0 ;; \
+    esac; \
+    if [ -n "$TOOLCHAIN_URL" ]; then \
+        curl -fL --retry 3 "$TOOLCHAIN_URL" -o /tmp/hpwnr-toolchain.tgz; \
+        echo "$TOOLCHAIN_SHA  /tmp/hpwnr-toolchain.tgz" | sha256sum -c -; \
+        tar -xzf /tmp/hpwnr-toolchain.tgz -C /opt; \
+        rm -f /tmp/hpwnr-toolchain.tgz; \
+    fi; \
+    rustup target add "$HPWNR_TARGET"; \
+    printf "HPWNR_SUPPORTED=1\nHPWNR_TARGET='%s'\nHPWNR_ENV='%s'\nHPWNR_LINKER='%s'\nHPWNR_CC='%s'\nHPWNR_AR='%s'\nHPWNR_CFLAGS='%s'\n" \
+        "$HPWNR_TARGET" "$HPWNR_ENV" "$HPWNR_LINKER" "$HPWNR_CC" "$HPWNR_AR" "$HPWNR_CFLAGS" \
+        > /tmp/hpwnr-build.env
+
+WORKDIR /src
+RUN . /tmp/hpwnr-build.env && \
+    if [ "$HPWNR_SUPPORTED" = "1" ]; then \
+        git clone --depth=1 --no-checkout https://github.com/wiktorbgu/hpwnr.git . && \
+        git fetch --depth=1 origin "$HPWNR_REF" && \
+        git checkout --detach FETCH_HEAD; \
+    else \
+        mkdir -p /out; \
+    fi
+
+RUN --mount=type=cache,id=hpwnr-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=hpwnr-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=hpwnr-target-${TARGETARCH}-${TARGETVARIANT},target=/src/target,sharing=locked \
+    set -eux; \
+    . /tmp/hpwnr-build.env; \
+    mkdir -p /out; \
+    if [ "$HPWNR_SUPPORTED" != "1" ]; then exit 0; fi; \
+    CARGO_TARGET_ENV=$(printf '%s' "$HPWNR_TARGET" | tr '[:lower:]-' '[:upper:]_'); \
+    export "CARGO_TARGET_${CARGO_TARGET_ENV}_LINKER=$HPWNR_LINKER"; \
+    export "CC_${HPWNR_ENV}=$HPWNR_CC"; \
+    export "AR_${HPWNR_ENV}=$HPWNR_AR"; \
+    if [ -n "$HPWNR_CFLAGS" ]; then export "CFLAGS_${HPWNR_ENV}=$HPWNR_CFLAGS"; fi; \
+    cargo build --release --locked --bin hpwnr --target "$HPWNR_TARGET"; \
+    cp "target/$HPWNR_TARGET/release/hpwnr" /out/hpwnr; \
+    chmod 0755 /out/hpwnr
   
 
 FROM --platform=$BUILDPLATFORM prebuild AS build
@@ -98,7 +182,7 @@ ENV GOCACHE=/var/cache/go-build \
     GOFLAGS="-modcacherw"
 
 # Сборка mihomo для целевой архитектуры
-RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
+RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod,sharing=locked \
     --mount=type=cache,id=mihomo-go-build,target=/var/cache/go-build \
     mkdir -p "$GOTMPDIR" && \
     echo "Building for $TARGETARCH $TARGETVARIANT" && \
@@ -116,34 +200,30 @@ RUN --mount=type=cache,id=mihomo-go-mod,target=/go/pkg/mod \
 
 WORKDIR /tmp
 
+RUN apk add --no-cache ca-certificates \
+    && update-ca-certificates
+
 #make work structure
-RUN mkdir -p build/usr/bin build/etc && \
+RUN mkdir -p build/usr/bin build/etc build/etc/ssl/certs && \
+    cp /etc/ssl/certs/ca-certificates.crt /tmp/build/etc/ssl/certs/ && \
     mv /src/mihomo build/usr/bin/mihomo
 
 COPY entrypoint.sh build/
 COPY mihomo-fs build/
 
-RUN set -eux; \
-    case "$TARGETARCH-$TARGETVARIANT" in \
-        amd64-*) HPWNR_ASSET="hpwnr-linux-x86_64" ;; \
-        arm64-*) HPWNR_ASSET="hpwnr-linux-arm64" ;; \
-        arm-v7) HPWNR_ASSET="hpwnr-linux-armv7" ;; \
-        arm-v5) HPWNR_ASSET="hpwnr-linux-armv5" ;; \
-        *) HPWNR_ASSET="" ;; \
-    esac; \
-    if [ -n "$HPWNR_ASSET" ]; then \
-        curl -fL --retry 3 "https://github.com/wiktorbgu/hpwnr/releases/latest/download/$HPWNR_ASSET" -o /tmp/build/usr/bin/hpwnr; \
-        chmod 0755 /tmp/build/usr/bin/hpwnr; \
-    fi
+# Копируем hpwnr, собранный из исходников для целевой архитектуры.
+COPY --from=hpwnr-build /out/ /tmp/build/usr/bin/
+RUN upx --best --lzma /tmp/build/usr/bin/hpwnr
+
 
 ARG UPX=0
 
-# Сжимаем готовые ELF-бинарники UPX, кроме armv5
+# Сжимаем готовые ELF-бинарники UPX
 RUN set -eux; \
     UPX_ENABLED="$UPX"; \
     unset UPX; \
-    if [ "$UPX_ENABLED" = "1" ] && { [ "$TARGETARCH" != "arm" ] || [ "$TARGETVARIANT" != "v5" ]; }; then \
-        for BIN in /tmp/build/usr/bin/mihomo /tmp/build/usr/bin/hpwnr; do \
+    if [ "$UPX_ENABLED" = "1" ]; then \
+        for BIN in /tmp/build/usr/bin/mihomo; do \
             if [ -f "$BIN" ]; then \
                 echo "=== Before UPX: $BIN ==="; \
                 ls -lh "$BIN"; \
@@ -157,18 +237,8 @@ RUN set -eux; \
         echo "UPX compression disabled (UPX=$UPX_ENABLED)"; \
     fi
 
-# Базовые образы для каждой архитектуры
-FROM --platform=linux/amd64 wiktorbgu/alpine-mikrotik:ip-nf-tables AS linux-amd64
-FROM --platform=linux/arm/v7 wiktorbgu/alpine-mikrotik:ip-nf-tables AS linux-armv7
-FROM --platform=linux/arm64 wiktorbgu/alpine-mikrotik:ip-nf-tables AS linux-arm64
-FROM --platform=linux/arm/v5 debian:trixie-slim AS linux-armv5
-
 # FINAL IMAGE
-FROM ${TARGETOS}-${TARGETARCH}${TARGETVARIANT}
-ARG TARGETPLATFORM \
-    TARGETARCH \
-    TARGETOS \
-    TARGETVARIANT
+FROM wiktorbgu/mikrotik-base
 
 COPY --from=build /tmp/build/ /
 
@@ -178,11 +248,14 @@ ENV DISABLE_NFTABLES=1 \
     WORKDIR="/etc/mihomo" \
     HEALTH_CHECK_ENABLE="true" \
     HEALTH_CHECK_URL="https://www.gstatic.com/generate_204" \
-    HEALTH_CHECK_INTERVAL=60 \
+    HEALTH_CHECK_INTERVAL=300 \
     HEALTH_CHECK_TIMEOUT=5000 \
     HEALTH_CHECK_LAZY="true" \
     HEALTH_CHECK_EXPECTED_STATUS=204 \
-    TOLERANCE=10 \
+    TOLERANCE=15 \
+    GROUP_TOLERANCE=15 \
+    GROUP_INTERVAL=60 \
+    GROUP_EMPTY_FALLBACK="REJECT" \
     MIXED_PORT=1080 \
     UI_PORT=9090 \
     EXTERNAL_CONTROLLER_ADDRESS="0.0.0.0" \
@@ -220,32 +293,6 @@ ENV DISABLE_NFTABLES=1 \
     UNIFIED_DELAY="true" \
     LOADBALANCE_STRATEGY="consistent-hashing"
 
-RUN case "$TARGETPLATFORM" in \
-        "linux/arm/v5") \
-            apt update && \
-            apt install -y bash iptables tzdata gettext-base iputils-ping traceroute procps ca-certificates kmod tini iproute2 && \
-            apt autoremove -y && \
-            apt clean -y && \
-            rm -rf /var/cache/apt/archives /var/lib/apt/lists/* && \
-            sed -i '1s|^#!/bin/sh|#!/bin/bash|' /entrypoint.sh && \
-            # IPv4
-            rm /usr/sbin/iptables /usr/sbin/iptables-save /usr/sbin/iptables-restore && \
-            ln -s /usr/sbin/iptables-legacy /usr/sbin/iptables && \
-            ln -s /usr/sbin/iptables-legacy-save /usr/sbin/iptables-save && \
-            ln -s /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-restore && \
-            # IPv6
-            rm /usr/sbin/ip6tables /usr/sbin/ip6tables-save /usr/sbin/ip6tables-restore && \
-            ln -s /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables && \
-            ln -s /usr/sbin/ip6tables-legacy-save /usr/sbin/ip6tables-save && \
-            ln -s /usr/sbin/ip6tables-legacy-restore /usr/sbin/ip6tables-restore;; \
-        linux/arm/v7) \
-            apk add --no-cache envsubst ca-certificates && \
-            rm -vrf /var/cache/apk/* ;; \
-        linux/amd64 | linux/arm64) \
-            apk add --no-cache envsubst ca-certificates && \
-            rm -vrf /var/cache/apk/* ;; \
-        *) echo "Unsupported platform: $TARGETPLATFORM" && exit 1 ;; \
-    esac && \
-    chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
 ENTRYPOINT ["tini", "--", "/entrypoint.sh"]

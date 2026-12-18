@@ -1,0 +1,64 @@
+#!/bin/sh
+# правила nft для настройки tproxy
+nft_rules() {
+  TPROXY_PORT=15123
+  TPROXY_MARK=0x123
+  TPROXY_TABLE=100
+
+ # --- nftables table ---
+  nft add table inet tproxy_ci
+
+  # --- divert chain для ускорения TCP ---
+  nft "add chain inet tproxy_ci divert {
+    type filter hook prerouting priority mangle - 5;
+    policy accept;
+  }"
+
+  # --- socket transparent (ускоряет established TCP) ---
+  nft add rule inet tproxy_ci divert \
+    meta l4proto tcp socket transparent 1 \
+    meta mark set $TPROXY_MARK \
+    accept
+
+  # --- prerouting (mangle, но не слишком рано) ---
+  nft "add chain inet tproxy_ci prerouting {
+    type filter hook prerouting priority mangle;
+    policy accept;
+  }"
+
+  # --- исключаем все локальные сервисы и служебные адреса ---
+  if ! nft add rule inet tproxy_ci prerouting fib daddr type { local, broadcast, multicast } return 2>/dev/null; then
+    # for ros < 7.22
+    nft add rule inet tproxy_ci prerouting ip daddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255, $LOCAL_IPS } return
+  fi
+
+  # --- защита от MPTCP ---
+  nft add rule inet tproxy_ci prerouting tcp option mptcp exists drop
+
+  # --- TPROXY ---
+  nft add rule inet tproxy_ci prerouting \
+    iifname \""$FIRST_IFACE"\" \
+    meta l4proto { tcp, udp } \
+    meta mark set $TPROXY_MARK \
+    tproxy ip to 127.0.0.1:$TPROXY_PORT \
+    accept
+
+  # --- policy routing ---
+  ip rule add fwmark $TPROXY_MARK lookup $TPROXY_TABLE pref 100 2>/dev/null || true
+  ip route replace local 0.0.0.0/0 dev lo table $TPROXY_TABLE proto static scope host
+
+  # если ядро без IPv6 — просто пропускаем
+  [ -f /proc/net/if_inet6 ] || return 0
+
+  # --- TPROXY IPv6 ---
+  nft add rule inet tproxy_ci prerouting \
+      iifname \""$FIRST_IFACE"\" \
+      meta l4proto { tcp, udp } \
+      meta mark set $TPROXY_MARK \
+      tproxy ip6 to [::1]:$TPROXY_PORT \
+      accept
+
+  # --- policy routing IPv6 ---
+  ip -6 rule add fwmark $TPROXY_MARK lookup $TPROXY_TABLE pref 100 2>/dev/null || true
+  ip -6 route replace local ::/0 dev lo table $TPROXY_TABLE
+}
